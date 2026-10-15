@@ -20,6 +20,21 @@ To start the daemon at login, add `atpsync start` to your shell profile or deskt
 autostart. If the daemon is already running, `atpsync start` exits 1 with an "already running"
 error, so it is safe to call from a login script.
 
+### Surviving reboots (Linux, systemd)
+
+`deploy/atpsync.service` is a systemd user unit that starts the daemon at boot and restarts it
+if it crashes:
+
+    systemctl --user link "$PWD/packages/cli/deploy/atpsync.service"
+    systemctl --user enable --now atpsync.service
+    loginctl enable-linger "$USER"   # start at boot, without waiting for a login
+
+It finds `atpsync` and `node` on `~/.local/bin`, `/usr/local/bin` or `/usr/bin`; edit its
+`PATH` line if yours live elsewhere. A clean exit (`atpsync stop`, `atpsync logout`, or a
+config change) is not restarted, so after re-running `atpsync setup` use
+`systemctl --user restart atpsync` instead of `atpsync start`. Daemon output also goes to the
+journal: `journalctl --user -u atpsync`.
+
 ## How it syncs
 
 - Local edits: file changes are picked up within ~2 s.
