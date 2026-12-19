@@ -14,9 +14,38 @@ export const FOLDER_COLLECTION = 'app.notesky.folder';
 
 export const FORMAT_VERSION = 1;
 
+const S32_CHAR = '234567abcdefghijklmnopqrstuvwxyz';
+let lastTidTimestamp = 0n;
+const tidClockId = BigInt(Math.floor(Math.random() * 1024));
+
+function s32Encode(i: bigint, length: number): string {
+  let out = '';
+  let n = i;
+  for (let k = 0; k < length; k++) {
+    out = S32_CHAR[Number(n & 31n)] + out;
+    n >>= 5n;
+  }
+  return out;
+}
+
+/**
+ * Strict 13-character ATProto TID (base32-sortable, monotonically increasing).
+ * Layout: 53-bit microsecond timestamp (top bit 0) + 10-bit random clock id = 63 bits.
+ */
+export function generateTid(): string {
+  let nowUs = BigInt(Date.now()) * 1000n;
+  if (nowUs <= lastTidTimestamp) nowUs = lastTidTimestamp + 1n;
+  lastTidTimestamp = nowUs;
+  const tidInt = ((nowUs & ((1n << 53n) - 1n)) << 10n) | tidClockId;
+  return s32Encode(tidInt, 13);
+}
+
 export function isEncrypted(
   content: EncryptedContent | PlaintextContent
 ): content is EncryptedContent {
+  if (typeof content !== 'object' || content === null) return false;
+  if (content.$type === 'app.notesky.note#encrypted') return true;
+  if (content.$type === 'app.notesky.note#plaintext') return false;
   return 'ciphertext' in content;
 }
 
@@ -56,10 +85,12 @@ export interface PlaintextNoteInput {
 export async function buildPlaintextNote(input: PlaintextNoteInput): Promise<NoteRecord> {
   const path = input.path.normalize('NFC');
   const title = titleFromPath(path);
+  const derivedSlug = slugify(title) || 'untitled';
   const content: PlaintextContent = {
+    $type: 'app.notesky.note#plaintext',
     path,
     title,
-    slug: input.slug ?? slugify(title),
+    slug: input.slug ?? derivedSlug,
     text: input.text,
     createdAt: input.createdAt,
     updatedAt: input.updatedAt,
@@ -82,6 +113,8 @@ export interface EncryptedAttachmentInput {
   meta: EncryptedAttachmentMeta;
   /** Opaque BlobRef returned by uploadBlob, embedded verbatim. */
   blob: unknown;
+  /** sha256 hex of the encrypted blob bytes (falls back to meta ciphertext hash if omitted). */
+  contentHash?: string;
   createdAt?: string;
   updatedAt: string;
 }
@@ -89,15 +122,19 @@ export interface EncryptedAttachmentInput {
 export async function buildEncryptedAttachment(
   input: EncryptedAttachmentInput
 ): Promise<AttachmentRecord> {
+  const meta: EncryptedAttachmentMeta = {
+    $type: 'app.notesky.attachment#encrypted',
+    ...input.meta,
+  };
   return {
     $type: 'app.notesky.attachment',
     vault: input.vault,
     formatVersion: FORMAT_VERSION,
     ...(input.createdAt !== undefined ? { createdAt: input.createdAt } : {}),
     updatedAt: input.updatedAt,
-    contentHash: await sha256Hex(input.meta.ciphertext),
+    contentHash: input.contentHash ?? (await sha256Hex(meta.ciphertext)),
     blob: input.blob,
-    meta: input.meta,
+    meta,
   };
 }
 
@@ -124,7 +161,11 @@ export async function buildPlaintextAttachment(
     updatedAt: input.updatedAt,
     contentHash: input.contentHash,
     blob: input.blob,
-    meta: { path: input.path.normalize('NFC'), mimeType: input.mimeType },
+    meta: {
+      $type: 'app.notesky.attachment#plaintext',
+      path: input.path.normalize('NFC'),
+      mimeType: input.mimeType,
+    },
   };
 }
 
@@ -136,13 +177,17 @@ export interface EncryptedNoteInput {
 }
 
 export async function buildEncryptedNote(input: EncryptedNoteInput): Promise<NoteRecord> {
+  const content: EncryptedContent = {
+    $type: 'app.notesky.note#encrypted',
+    ...input.content,
+  };
   return {
     $type: 'app.notesky.note',
     vault: input.vault,
     formatVersion: FORMAT_VERSION,
     ...(input.createdAt !== undefined ? { createdAt: input.createdAt } : {}),
     updatedAt: input.updatedAt,
-    contentHash: await sha256Hex(input.content.ciphertext),
-    content: input.content,
+    contentHash: await sha256Hex(content.ciphertext),
+    content,
   };
 }

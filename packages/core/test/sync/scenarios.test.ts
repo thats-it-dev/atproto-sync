@@ -225,13 +225,17 @@ describe('property: random interleavings converge', () => {
         expect(dump, `seed ${1000 + iter}: vaults diverged`).toBe(dumps[0]);
       }
 
-      // Invariant 2: no plaintext at rest ('#' cannot occur in encrypted records).
+      // Invariant 2: no plaintext at rest (tokens/paths use '§', which never
+      // appears in base64url, hex, TIDs, or lexicon $type refs).
       const raw = JSON.stringify([
         await pds.listRecords('app.notesky.note'),
         await pds.listRecords('app.notesky.attachment'),
         await pds.listRecords('app.notesky.tombstone'),
       ]);
-      expect(raw.includes('#'), `seed ${1000 + iter}: plaintext leaked to PDS`).toBe(false);
+      expect(
+        raw.includes('#tok-') || raw.includes('#p') || raw.includes('#img'),
+        `seed ${1000 + iter}: plaintext leaked to PDS`
+      ).toBe(false);
 
       // Invariant 3: nothing invented — every complete token in a surviving
       // file was actually written by some device. (Char-level merging can

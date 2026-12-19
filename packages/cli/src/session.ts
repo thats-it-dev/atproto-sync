@@ -7,7 +7,13 @@ import * as path from 'node:path';
 import { promises as fs } from 'node:fs';
 import { RealPdsClient, login } from '@atproto-sync/core/atproto/pds-client';
 import type { PdsClient } from '@atproto-sync/core/sync/pds';
-import { isPublicNote, removePublicFlag, setPublicFlag } from '@atproto-sync/core/publish/frontmatter';
+import {
+  getPublicSlug,
+  isPublicNote,
+  removePublicFlag,
+  setPublicFlag,
+  validateSlug,
+} from '@atproto-sync/core/publish/frontmatter';
 import { fromB64 } from '@atproto-sync/core/crypto/box';
 import {
   NOTE_COLLECTION,
@@ -15,8 +21,10 @@ import {
   VAULT_COLLECTION,
 } from '@atproto-sync/core/lexicon/build';
 import type { VaultRecord } from '@atproto-sync/core/lexicon/types';
-import { SyncEngine } from '@atproto-sync/core/sync/engine';
-import { FsVaultAdapter, isMarkdownPath, resolveInsideVault } from './fs-vault';
+import { SyncEngine, type SyncCursorState, type VaultAdapter } from '@atproto-sync/core/sync/engine';
+import { isIgnored } from '@atproto-sync/core/sync/ignore';
+import { validateVaultPath } from '@atproto-sync/core/sync/path-safety';
+import { assertSafeRealPath, FsVaultAdapter, isMarkdownPath, withInternalIgnores } from './fs-vault';
 import { FsIndexStore } from './fs-store';
 import { resolvePdsUrl } from './resolve-pds';
 import { AtpsyncError } from './errors';
@@ -35,15 +43,56 @@ export interface ConnectDeps {
 }
 
 let connCache: { key: string; conn: Connection } | null = null;
+const vaultAdapterCache = new Map<string, { adapter: FsVaultAdapter; ignorePatterns: string[] }>();
+
+function getOrCreateVaultAdapter(vaultDir: string, ignorePatterns: string[]): FsVaultAdapter {
+  const key = path.resolve(vaultDir);
+  let entry = vaultAdapterCache.get(key);
+  if (entry) {
+    entry.ignorePatterns = ignorePatterns;
+    return entry.adapter;
+  }
+  const ref = { ignorePatterns };
+  const adapter = new FsVaultAdapter(
+    vaultDir,
+    () => ref.ignorePatterns,
+    path.join(vaultDir, '.atpsync', 'inodes.json')
+  );
+  entry = {
+    adapter,
+    get ignorePatterns() {
+      return ref.ignorePatterns;
+    },
+    set ignorePatterns(v: string[]) {
+      ref.ignorePatterns = v;
+    },
+  };
+  vaultAdapterCache.set(key, entry);
+  return adapter;
+}
 
 /** Drop the cached session (after logout, setup, or an auth failure). */
 export function clearConnectionCache(): void {
   connCache = null;
 }
 
+/** Best-effort server-side session revocation for the cached connection, then clear cache. */
+export async function revokeCachedSession(): Promise<void> {
+  const cached = connCache?.conn.pds;
+  connCache = null;
+  if (cached && typeof (cached as Partial<RealPdsClient>).deleteSession === 'function') {
+    await (cached as RealPdsClient).deleteSession().catch(() => {});
+  }
+}
+
 export function isAuthFailure(err: unknown): boolean {
   const e = err as { status?: unknown; error?: unknown } | null;
-  return Number(e?.status) === 401 || e?.error === 'AuthenticationRequired' || e?.error === 'ExpiredToken';
+  return (
+    Number(e?.status) === 401 ||
+    e?.error === 'AuthenticationRequired' ||
+    e?.error === 'ExpiredToken' ||
+    e?.error === 'InvalidToken'
+  );
 }
 
 /** A raw PDS auth failure, or a sign-in already mapped to AtpsyncError('AUTH'). */
@@ -99,6 +148,8 @@ export interface SyncSummary {
   warnings: string[];
   /** Attachment paths skipped because they exceed the PDS blob limit. */
   skippedPaths: string[];
+  /** Repo paths (`collection/rkey`) written to the PDS in this sync (for commit-echo suppression). */
+  pushedPaths: string[];
   lastSyncAt: string;
   vaultDir: string;
 }
@@ -110,6 +161,10 @@ export interface SyncHooks {
   vaultDir?: string;
   /** Use this client instead of logging in (tests). */
   pds?: PdsClient;
+  /** Reuse a VaultAdapter instance across syncs (preserves attachment hashCache). */
+  vault?: VaultAdapter;
+  /** Optional persistent-in-process repo rev cache (skips idle listRecords). */
+  cursorState?: SyncCursorState;
 }
 
 /** Run one full sync (notes + attachments, including the CAS-retry pass). */
@@ -126,16 +181,14 @@ export async function runSync(
 
   const warnings: string[] = [];
   let ops = 0;
+  const vault = hooks.vault ?? getOrCreateVaultAdapter(vaultDir, cfg.ignorePatterns);
   const engine = new SyncEngine({
     pds,
-    vault: new FsVaultAdapter(
-      vaultDir,
-      () => cfg.ignorePatterns,
-      path.join(vaultDir, '.atpsync', 'inodes.json')
-    ),
+    vault,
     index: new FsIndexStore(path.join(vaultDir, '.atpsync', 'index.json')),
     masterKey,
     vaultRkey: cfg.vaultRkey,
+    cursorState: hooks.cursorState,
     onProgress: (done, total) => {
       ops++;
       hooks.onProgress?.(done, total);
@@ -148,13 +201,18 @@ export async function runSync(
 
   await engine.sync();
   const lastSyncAt = new Date().toISOString();
-  // Persist against a fresh read so we don't clobber concurrent config edits.
-  await saveConfig({ ...(await loadConfig()), lastSyncAt });
+  // Persist against a fresh read so we don't clobber concurrent config edits
+  // and never write onto / resurrect credentials after `atpsync logout`.
+  const latest = await loadConfig();
+  if (latest.appPassword && latest.masterKeyB64) {
+    await saveConfig({ ...latest, lastSyncAt });
+  }
   return {
     ok: true,
     opsExecuted: ops,
     warnings,
     skippedPaths: [...engine.lastSkippedPaths],
+    pushedPaths: [...engine.lastPushedPaths],
     lastSyncAt,
     vaultDir,
   };
@@ -166,6 +224,15 @@ export interface ToggleResult {
   summary: SyncSummary | null;
 }
 
+export interface FlipResult {
+  changed: boolean;
+  message: string;
+  /** Original file contents before flipping (set when changed === true, for rollback on failed sync). */
+  previousContent?: string;
+  /** Resolved real path of the note (set when changed === true, for rollback on failed sync). */
+  absPath?: string;
+}
+
 /** Flip a note's public flag in its frontmatter (no sync). */
 export async function flipPublicFlag(
   cfg: AtpsyncConfig,
@@ -173,20 +240,32 @@ export async function flipPublicFlag(
   makePublic: boolean,
   slug?: string,
   vaultDirOverride?: string
-): Promise<{ changed: boolean; message: string }> {
+): Promise<FlipResult> {
   const vaultDir = boundVaultDir(cfg, vaultDirOverride);
-  if (!isMarkdownPath(relPath)) {
+  const normalized = validateVaultPath(relPath);
+  if (isIgnored(normalized, withInternalIgnores(cfg.ignorePatterns))) {
+    throw new Error(`Unsafe vault path (ignored): ${relPath}`);
+  }
+  if (!isMarkdownPath(normalized)) {
     throw new Error(`"${relPath}" is not a markdown note; only .md files can be published.`);
   }
-  const abs = resolveInsideVault(vaultDir, relPath);
+  if (makePublic && slug !== undefined && slug !== '') {
+    validateSlug(slug);
+  }
+  const abs = await assertSafeRealPath(vaultDir, normalized);
   let content: string;
   try {
     content = await fs.readFile(abs, 'utf8');
-  } catch {
-    throw new Error(`No vault file at "${relPath}" (vault: ${vaultDir}).`);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(`No vault file at "${relPath}" (vault: ${vaultDir}).`);
+    }
+    throw err;
   }
   const publicNow = isPublicNote(content);
-  if (makePublic === publicNow) {
+  const currentSlug = getPublicSlug(content);
+  const slugChanging = makePublic && publicNow && Boolean(slug) && slug !== currentSlug;
+  if (makePublic === publicNow && !slugChanging) {
     return { changed: false, message: `No change: "${relPath}" is already ${publicNow ? 'public' : 'private'}.` };
   }
   const next = makePublic ? setPublicFlag(content, slug) : removePublicFlag(content);
@@ -194,10 +273,10 @@ export async function flipPublicFlag(
   const message = makePublic
     ? `"${relPath}" is now public${slug ? ` at /${slug}` : ''} (plaintext record, embedded attachments cascade to public).`
     : `"${relPath}" is now private again (record re-encrypted, key rotated).`;
-  return { changed: true, message };
+  return { changed: true, message, previousContent: content, absPath: abs };
 }
 
-/** Flip a note's public flag in its frontmatter, then sync. */
+/** Flip a note's public flag in its frontmatter, then sync (rolling back on failed sync). */
 export async function togglePublic(
   cfg: AtpsyncConfig,
   relPath: string,
@@ -206,8 +285,15 @@ export async function togglePublic(
   hooks: SyncHooks = {}
 ): Promise<ToggleResult> {
   const flip = await flipPublicFlag(cfg, relPath, makePublic, slug, hooks.vaultDir);
-  if (!flip.changed) return { ...flip, summary: null };
-  return { ...flip, summary: await runSync(cfg, hooks) };
+  if (!flip.changed) return { changed: flip.changed, message: flip.message, summary: null };
+  try {
+    return { changed: flip.changed, message: flip.message, summary: await runSync(cfg, hooks) };
+  } catch (err) {
+    if (flip.previousContent !== undefined && flip.absPath) {
+      await fs.writeFile(flip.absPath, flip.previousContent, 'utf8').catch(() => {});
+    }
+    throw err;
+  }
 }
 
 export interface VaultStatus {

@@ -73,7 +73,12 @@ export async function main(argv: string[], env: CliEnv = defaultEnv()): Promise<
       },
     });
   } catch (err) {
-    env.io.stderr(`atpsync: ${(err as Error).message}\n\n${USAGE}\n`);
+    const msg = (err as Error).message;
+    if (argv.includes('--json')) {
+      env.io.stdout(`${JSON.stringify({ ok: false, error: { code: 'USAGE', message: msg } })}\n`);
+    } else {
+      env.io.stderr(`atpsync: ${msg}\n\n${USAGE}\n`);
+    }
     return EXIT_CODES.USAGE;
   }
   const { values, positionals } = parsed;
@@ -103,7 +108,10 @@ export async function main(argv: string[], env: CliEnv = defaultEnv()): Promise<
       case 'publish':
       case 'unpublish': {
         const target = rest[0];
-        if (!target) throw new AtpsyncError('USAGE', `usage: atpsync ${cmd} <path>${cmd === 'publish' ? ' [slug]' : ''}`);
+        const maxArgs = cmd === 'publish' ? 2 : 1;
+        if (!target || rest.length > maxArgs) {
+          throw new AtpsyncError('USAGE', `usage: atpsync ${cmd} <path>${cmd === 'publish' ? ' [slug]' : ''}`);
+        }
         const r = await publishCommand(deps, {
           path: target,
           makePublic: cmd === 'publish',
@@ -118,11 +126,14 @@ export async function main(argv: string[], env: CliEnv = defaultEnv()): Promise<
         return 0;
       }
       case 'setup': {
+        if (rest.length > 1) {
+          throw new AtpsyncError('USAGE', 'usage: atpsync setup [folder]');
+        }
         // The daemon would keep syncing under the old binding/credentials: stop it, restart it after.
         const stopped = await stopCommand();
         if (stopped.wasRunning) env.io.stderr(`Stopped the atpsync daemon (pid ${stopped.pid}) for setup.\n`);
         const setup = env.setup ?? ((cwd, folder) => runSetup(createTtyIO(cwd, folder)));
-        await setup(env.cwd, rest.join(' ') || undefined);
+        await setup(env.cwd, rest[0] || undefined);
         clearConnectionCache();
         if (stopped.wasRunning) {
           const r = await startCommand(deps, env.ctl);
@@ -131,7 +142,9 @@ export async function main(argv: string[], env: CliEnv = defaultEnv()): Promise<
         return 0;
       }
       case 'daemon': {
-        const log = createFileLogger(logPath(), { mirror: process.stdout.isTTY ? process.stdout : null });
+        const mirrorStdout =
+          process.stdout.isTTY || Boolean(process.env.JOURNAL_STREAM || process.env.INVOCATION_ID);
+        const log = createFileLogger(logPath(), { mirror: mirrorStdout ? process.stdout : null });
         log.rotateIfNeeded();
         await runDaemon({
           loadConfig,

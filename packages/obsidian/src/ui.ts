@@ -5,6 +5,16 @@
  */
 import { setIcon } from 'obsidian';
 
+/** Return true only for valid http: or https: URLs. */
+export function isSafeHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * setIcon with a fallback: newer Lucide names (cloud-sync, cloud-check,
  * cloud-alert) may be absent from older Obsidian builds, which render nothing.
@@ -23,8 +33,19 @@ export function createBusyRow(parent: HTMLElement, text: string): HTMLElement {
 }
 
 export function createLinkButton(parent: HTMLElement, url: string, label: string): HTMLAnchorElement {
+  if (!isSafeHttpUrl(url)) {
+    throw new Error(`Refusing to create link for unsafe URL: ${url}`);
+  }
   const link = parent.createEl('a', { text: label, href: url, cls: 'atproto-sync-link-button' });
   link.setAttr('target', '_blank');
-  link.setAttr('rel', 'noopener');
+  link.setAttr('rel', 'noopener noreferrer');
   return link;
+}
+
+/** Open an external http(s) URL in a new window with noopener,noreferrer. */
+export function openExternalUrl(url: string): void {
+  if (!isSafeHttpUrl(url)) {
+    throw new Error(`Refusing to open unsafe URL: ${url}`);
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
 }

@@ -15,15 +15,40 @@ function isIndexEntry(value: unknown): value is IndexEntry {
     typeof e.path === 'string' &&
     typeof e.rkey === 'string' &&
     typeof e.baseContent === 'string' &&
-    typeof e.lastCid === 'string'
+    typeof e.lastCid === 'string' &&
+    (e.collection === undefined || typeof e.collection === 'string') &&
+    (e.remotePath === undefined || typeof e.remotePath === 'string')
   );
 }
 
 function request<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error("IndexedDB request failed"));
+    req.onerror = () => reject(req.error ?? new Error('IndexedDB request failed'));
   });
+}
+
+function deleteDatabase(name: string): Promise<void> {
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.deleteDatabase(name);
+      req.onsuccess = () => resolve();
+      req.onerror = () => resolve();
+      req.onblocked = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function databaseExists(name: string): Promise<boolean | null> {
+  if (typeof indexedDB.databases !== 'function') return null;
+  try {
+    const dbs = await indexedDB.databases();
+    return dbs.some((d) => d.name === name);
+  } catch {
+    return null;
+  }
 }
 
 /** IndexStore + settings blob persisted in IndexedDB, one database per vault. */
@@ -34,13 +59,50 @@ export class IndexedDbStore implements IndexStore {
 
   private open(): Promise<IDBDatabase> {
     if (!this.dbPromise) {
-      const req = indexedDB.open(`notesky/${this.vaultId}`, 1);
-      req.onupgradeneeded = () => {
-        req.result.createObjectStore(STORE_NAME);
-      };
-      this.dbPromise = request(req as IDBRequest<IDBDatabase>);
+      this.dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+        try {
+          const req = indexedDB.open(`notesky/${this.vaultId}`, 1);
+          req.onupgradeneeded = () => {
+            if (!req.result.objectStoreNames.contains(STORE_NAME)) {
+              req.result.createObjectStore(STORE_NAME);
+            }
+          };
+          req.onsuccess = () => {
+            const db = req.result;
+            db.onversionchange = () => {
+              db.close();
+              this.dbPromise = null;
+            };
+            resolve(db);
+          };
+          req.onerror = () => {
+            this.dbPromise = null;
+            reject(req.error ?? new Error('IndexedDB open failed'));
+          };
+          req.onblocked = () => {
+            this.dbPromise = null;
+            reject(new Error('IndexedDB open blocked'));
+          };
+        } catch (err) {
+          this.dbPromise = null;
+          reject(err);
+        }
+      });
     }
     return this.dbPromise;
+  }
+
+  /** Close the underlying database handle (called on plugin unload). */
+  async close(): Promise<void> {
+    const pending = this.dbPromise;
+    this.dbPromise = null;
+    if (!pending) return;
+    try {
+      const db = await pending;
+      db.close();
+    } catch {
+      // open failed; nothing to close
+    }
   }
 
   private async get(key: string): Promise<unknown> {
@@ -51,8 +113,52 @@ export class IndexedDbStore implements IndexStore {
 
   private async put(key: string, value: unknown): Promise<void> {
     const db = await this.open();
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    await request(tx.objectStore(STORE_NAME).put(value, key));
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'));
+      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+      tx.objectStore(STORE_NAME).put(value, key);
+    });
+  }
+
+  /**
+   * One-time migration from the legacy vault-name-keyed DB (`notesky/${legacyVaultId}`)
+   * to this vault-ID-keyed DB when the new DB has no settings yet. Copies settings
+   * and sync index, closes the legacy handle, and deletes the legacy database.
+   */
+  async migrateFrom(legacyVaultId: string): Promise<boolean> {
+    if (!legacyVaultId || legacyVaultId === this.vaultId) return false;
+    if ((await this.loadSettings()) !== null) return false;
+
+    const legacyDbName = `notesky/${legacyVaultId}`;
+    const exists = await databaseExists(legacyDbName);
+    if (exists === false) return false;
+
+    const legacy = new IndexedDbStore(legacyVaultId);
+    let legacySettings: SettingsBlob | null = null;
+    let legacyIndex: IndexEntry[] = [];
+    try {
+      legacySettings = await legacy.loadSettings();
+      legacyIndex = await legacy.load();
+    } finally {
+      await legacy.close();
+    }
+
+    if (legacySettings === null && legacyIndex.length === 0) {
+      // Clean up the empty DB if we had to probe-open it (when indexedDB.databases() is absent).
+      if (exists === null) await deleteDatabase(legacyDbName);
+      return false;
+    }
+
+    if (legacyIndex.length > 0) {
+      await this.save(legacyIndex);
+    }
+    if (legacySettings !== null) {
+      await this.saveSettings(legacySettings);
+    }
+    await deleteDatabase(legacyDbName);
+    return true;
   }
 
   async load(): Promise<IndexEntry[]> {

@@ -3,7 +3,7 @@
   "version": "0.1.13",
   "private": true,
   "description": "Sync your Obsidian vault to your ATProto PDS, E2E-encrypted, with per-note publishing.",
-  "license": "ISC",
+  "license": "MIT",
   "scripts": {
     "test": "pnpm -r test",
     "typecheck": "pnpm -r typecheck",

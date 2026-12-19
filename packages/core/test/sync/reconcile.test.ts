@@ -105,13 +105,15 @@ describe('reconcile: deletes with edit-wins semantics', () => {
 });
 
 describe('reconcile: duplicate remote records at one path', () => {
-  it('keeps the lowest rkey and deletes the duplicate', () => {
+  it('keeps the lowest rkey and deletes the duplicate without tombstoning', () => {
     const ops = reconcile(
       [file('a.md', 'mine')],
       [note('r1', 'cid-1', 'a.md', 'mine'), note('r9', 'cid-9', 'a.md', 'theirs')],
       [entry('a.md', 'r1', 'mine', 'cid-1')]
     );
-    expect(ops).toEqual([{ kind: 'deleteRemote', rkey: 'r9', path: 'a.md', swapCid: 'cid-9' }]);
+    expect(ops).toEqual([
+      { kind: 'deleteRemote', rkey: 'r9', path: 'a.md', swapCid: 'cid-9', noTombstone: true },
+    ]);
   });
 
   it('drops index entries whose record vanished so the file re-merges with the survivor', () => {

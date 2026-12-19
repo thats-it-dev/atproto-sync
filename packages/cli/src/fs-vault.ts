@@ -3,14 +3,17 @@
  * without Obsidian. Paths are NFC-normalized relative POSIX-style paths, the
  * same contract ObsidianVaultAdapter honours.
  */
+import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { sha256Hex } from '@atproto-sync/core/lexicon/build';
 import { isIgnored } from '@atproto-sync/core/sync/ignore';
-import type { VaultAdapter } from '@atproto-sync/core/sync/engine';
+import { validateVaultPath } from '@atproto-sync/core/sync/path-safety';
+import { CONFLICTS_FOLDER, type VaultAdapter } from '@atproto-sync/core/sync/engine';
 import type { LocalFile, RenameHint } from '@atproto-sync/core/sync/reconcile';
 
 const MARKDOWN_RE = /\.md$/i;
+const DEFAULT_OWN_CHANGE_TTL_MS = 3000;
 
 /** atpsync's own per-vault files (index, lock, daemon state): never synced, whatever the user's ignore list says. */
 export const INTERNAL_IGNORES = ['.atpsync/'];
@@ -26,11 +29,67 @@ export function isMarkdownPath(relPath: string): boolean {
 
 /** Relative POSIX path -> absolute fs path under root, rejecting escapes out of root. */
 export function resolveInsideVault(root: string, relPath: string): string {
-  const norm = path.posix.normalize(relPath.normalize('NFC'));
-  if (norm.startsWith('..') || path.isAbsolute(norm)) {
+  if (!relPath || relPath.includes('\0') || relPath.includes('\\') || path.isAbsolute(relPath)) {
     throw new Error(`Unsafe vault path: ${relPath}`);
   }
-  return path.join(root, ...norm.split('/'));
+  const norm = path.posix.normalize(relPath.normalize('NFC'));
+  if (!norm || norm === '.' || norm === '..' || norm.startsWith('../') || path.posix.isAbsolute(norm)) {
+    throw new Error(`Unsafe vault path: ${relPath}`);
+  }
+  const absRoot = path.resolve(root);
+  const abs = path.resolve(absRoot, ...norm.split('/'));
+  if (!abs.startsWith(absRoot + path.sep)) {
+    throw new Error(`Unsafe vault path: ${relPath}`);
+  }
+  return abs;
+}
+
+/**
+ * Resolve `relPath` under `realpath(root)` and reject any symlink component along
+ * the path (existing parents or the target itself) so symlinks inside the vault
+ * can never be used to read, write, or delete files outside the vault.
+ */
+export async function assertSafeRealPath(root: string, relPath: string): Promise<string> {
+  const abs = resolveInsideVault(root, relPath);
+  const absRoot = path.resolve(root);
+  const relFromRoot = path.relative(absRoot, abs);
+  const parts = relFromRoot.split(path.sep).filter(Boolean);
+  if (parts.length === 0) {
+    throw new Error(`Unsafe vault path: ${relPath}`);
+  }
+
+  let realRoot: string;
+  try {
+    realRoot = await fs.realpath(absRoot);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      realRoot = absRoot;
+    } else {
+      throw err;
+    }
+  }
+
+  let cur = realRoot;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    try {
+      const lst = await fs.lstat(cur);
+      if (lst.isSymbolicLink()) {
+        throw new Error(`Unsafe vault path (symlink): ${relPath}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        break; // remaining segments don't exist yet; parents above are verified real dirs inside realRoot
+      }
+      throw err;
+    }
+  }
+
+  const finalAbs = path.resolve(realRoot, ...parts);
+  if (!finalAbs.startsWith(realRoot + path.sep)) {
+    throw new Error(`Unsafe vault path: ${relPath}`);
+  }
+  return finalAbs;
 }
 
 export class FsVaultAdapter implements VaultAdapter {
@@ -40,6 +99,10 @@ export class FsVaultAdapter implements VaultAdapter {
    * attachments that still exist (edited or deleted files drop out).
    */
   private hashCache = new Map<string, string>();
+  /** Markdown text cache keyed by rel|mtimeMs|size so unchanged notes aren't re-read every sync. */
+  private noteCache = new Map<string, string>();
+  private activeOwnPaths = new Map<string, number>();
+  private recentOwnChanges = new Map<string, number>();
 
   /** Number of cached attachment hashes (for tests / diagnostics). */
   get attachmentCacheSize(): number {
@@ -55,14 +118,61 @@ export class FsVaultAdapter implements VaultAdapter {
     private readonly root: string,
     private readonly ignorePatterns: () => string[],
     private readonly inodeStatePath?: string,
+    private readonly ownChangeTtlMs: number = DEFAULT_OWN_CHANGE_TTL_MS,
   ) {}
+
+  private evictNoteCache(relPath: string): void {
+    const prefix = `${relPath.normalize('NFC')}|`;
+    for (const key of this.noteCache.keys()) {
+      if (key.startsWith(prefix)) this.noteCache.delete(key);
+    }
+  }
+
+  private async withOwnChange<T>(relPath: string, fn: () => Promise<T>): Promise<T> {
+    const p = relPath.normalize('NFC');
+    this.activeOwnPaths.set(p, (this.activeOwnPaths.get(p) ?? 0) + 1);
+    this.recentOwnChanges.set(p, Date.now() + this.ownChangeTtlMs);
+    try {
+      return await fn();
+    } finally {
+      const remaining = (this.activeOwnPaths.get(p) ?? 1) - 1;
+      if (remaining <= 0) this.activeOwnPaths.delete(p);
+      else this.activeOwnPaths.set(p, remaining);
+      this.recentOwnChanges.set(p, Date.now() + this.ownChangeTtlMs);
+    }
+  }
+
+  /** True when `relPath` was written/removed by this adapter recently (suppresses fs.watch echo syncs). */
+  isOwnChange(relPath: string): boolean {
+    const p = relPath.normalize('NFC');
+    if ((this.activeOwnPaths.get(p) ?? 0) > 0) return true;
+    const now = Date.now();
+    for (const [key, expiresAt] of this.recentOwnChanges) {
+      if (now > expiresAt) this.recentOwnChanges.delete(key);
+    }
+    const expiresAt = this.recentOwnChanges.get(p);
+    return expiresAt !== undefined && now <= expiresAt;
+  }
 
   private ignored(rel: string): boolean {
     return isIgnored(rel, withInternalIgnores(this.ignorePatterns()));
   }
 
-  private toAbs(relPath: string): string {
-    return resolveInsideVault(this.root, relPath);
+  private async toSafeReadableAbs(relPath: string): Promise<string> {
+    const normalized = validateVaultPath(relPath);
+    if (this.ignored(normalized)) {
+      throw new Error(`Unsafe vault path (ignored): ${relPath}`);
+    }
+    return assertSafeRealPath(this.root, normalized);
+  }
+
+  private async toSafeWritableAbs(relPath: string, allowConflictStash = false): Promise<string> {
+    const normalized = validateVaultPath(relPath);
+    const isConflictStash = allowConflictStash && normalized.startsWith(`${CONFLICTS_FOLDER}/`);
+    if (!isConflictStash && this.ignored(normalized)) {
+      throw new Error(`Unsafe vault path (ignored): ${relPath}`);
+    }
+    return assertSafeRealPath(this.root, normalized);
   }
 
   private toRel(abs: string): string {
@@ -92,27 +202,57 @@ export class FsVaultAdapter implements VaultAdapter {
 
   async readAll(): Promise<LocalFile[]> {
     const out: LocalFile[] = [];
+    const next = new Map<string, string>();
     for await (const abs of this.walk(this.root)) {
       const rel = this.toRel(abs);
       if (!MARKDOWN_RE.test(rel)) continue;
       if (this.ignored(rel)) continue;
-      out.push({ path: rel, content: await fs.readFile(abs, 'utf8') });
+      try {
+        const stat = await fs.stat(abs);
+        const cacheKey = `${rel}|${stat.mtimeMs}|${stat.size}`;
+        let content = this.noteCache.get(cacheKey);
+        if (content === undefined) {
+          content = await fs.readFile(abs, 'utf8');
+        }
+        next.set(cacheKey, content);
+        out.push({ path: rel, content });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw err;
+      }
     }
+    this.noteCache = next;
     return out;
   }
 
-  async readAllAttachments(): Promise<Array<{ path: string; hash: string; size: number }>> {
+  async readAllAttachments(maxBytes?: number): Promise<Array<{ path: string; hash: string; size: number }>> {
     const out: Array<{ path: string; hash: string; size: number }> = [];
     const next = new Map<string, string>();
     for await (const abs of this.walk(this.root)) {
       const rel = this.toRel(abs);
       if (MARKDOWN_RE.test(rel)) continue;
       if (this.ignored(rel)) continue;
-      const stat = await fs.stat(abs);
+      let stat;
+      try {
+        stat = await fs.stat(abs);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw err;
+      }
+      if (maxBytes !== undefined && stat.size > maxBytes) {
+        out.push({ path: rel, hash: '', size: stat.size });
+        continue;
+      }
       const cacheKey = `${rel}|${stat.mtimeMs}|${stat.size}`;
       let hash = this.hashCache.get(cacheKey);
       if (!hash) {
-        const bytes = new Uint8Array(await fs.readFile(abs));
+        let bytes: Uint8Array;
+        try {
+          bytes = new Uint8Array(await fs.readFile(abs));
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+          throw err;
+        }
         hash = await sha256Hex(bytes);
       }
       next.set(cacheKey, hash);
@@ -123,20 +263,26 @@ export class FsVaultAdapter implements VaultAdapter {
   }
 
   async write(relPath: string, content: string): Promise<void> {
-    const abs = this.toAbs(relPath);
-    await fs.mkdir(path.dirname(abs), { recursive: true });
-    await fs.writeFile(abs, content, 'utf8');
+    const abs = await this.toSafeWritableAbs(relPath, true);
+    this.evictNoteCache(relPath);
+    await this.withOwnChange(relPath, async () => {
+      await fs.mkdir(path.dirname(abs), { recursive: true });
+      await fs.writeFile(abs, content, 'utf8');
+    });
   }
 
   async remove(relPath: string): Promise<void> {
-    const abs = this.toAbs(relPath);
-    await fs.rm(abs, { force: true });
-    await this.pruneEmptyDirs(path.dirname(abs));
+    const abs = await this.toSafeWritableAbs(relPath, false);
+    this.evictNoteCache(relPath);
+    await this.withOwnChange(relPath, async () => {
+      await fs.rm(abs, { force: true });
+      await this.pruneEmptyDirs(path.dirname(abs));
+    });
   }
 
   /** Remove now-empty directories above a deleted file, stopping at the vault root. */
   private async pruneEmptyDirs(dir: string): Promise<void> {
-    const root = path.resolve(this.root);
+    const root = await fs.realpath(this.root).catch(() => path.resolve(this.root));
     let current = path.resolve(dir);
     while (current !== root && current.startsWith(root + path.sep)) {
       try {
@@ -152,30 +298,41 @@ export class FsVaultAdapter implements VaultAdapter {
   private inodes: Map<string, string> | null = null;
 
   private async loadInodes(): Promise<Map<string, string> | null> {
-    if (this.inodes) return this.inodes;
-    if (!this.inodeStatePath) return null;
-    try {
-      const parsed = JSON.parse(await fs.readFile(this.inodeStatePath, 'utf8')) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const map = new Map<string, string>();
-        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-          if (typeof v === 'string') map.set(k, v);
+    if (this.inodeStatePath) {
+      try {
+        const parsed = JSON.parse(await fs.readFile(this.inodeStatePath, 'utf8')) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const map = new Map<string, string>();
+          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            if (typeof v === 'string') map.set(k, v);
+          }
+          this.inodes = map;
+          return map;
         }
-        return map;
+      } catch {
+        // first run or unreadable: fall back to in-memory history if any
       }
-    } catch {
-      // first run or unreadable: no history to compare against
     }
-    return null;
+    return this.inodes;
   }
 
   private async saveInodes(map: Map<string, string>): Promise<void> {
     this.inodes = map;
     if (!this.inodeStatePath) return;
-    await fs.mkdir(path.dirname(this.inodeStatePath), { recursive: true });
-    const tmp = `${this.inodeStatePath}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(Object.fromEntries(map), null, 2), 'utf8');
-    await fs.rename(tmp, this.inodeStatePath);
+    await fs.mkdir(path.dirname(this.inodeStatePath), { recursive: true, mode: 0o700 });
+    const tmp = `${this.inodeStatePath}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+    try {
+      await fs.writeFile(tmp, JSON.stringify(Object.fromEntries(map), null, 2), {
+        encoding: 'utf8',
+        mode: 0o600,
+        flag: 'wx',
+      });
+      await fs.chmod(tmp, 0o600).catch(() => {});
+      await fs.rename(tmp, this.inodeStatePath);
+    } catch (err) {
+      await fs.rm(tmp, { force: true });
+      throw err;
+    }
   }
 
   /**
@@ -193,10 +350,11 @@ export class FsVaultAdapter implements VaultAdapter {
     const byInode = new Map<string, string>();
     for await (const abs of this.walk(this.root)) {
       const rel = this.toRel(abs);
-      if (isIgnored(rel, this.ignorePatterns())) continue;
+      if (this.ignored(rel)) continue;
       let ino: string;
       try {
         const st = await fs.stat(abs, { bigint: true });
+        if (st.birthtimeNs === 0n) continue; // FS lacks birthtime: avoid false rename matches on recycled inodes
         ino = `${st.ino}:${st.birthtimeNs}`;
       } catch {
         continue; // vanished mid-walk
@@ -227,14 +385,17 @@ export class FsVaultAdapter implements VaultAdapter {
   }
 
   async readBinary(relPath: string): Promise<Uint8Array> {
-    const bytes = await fs.readFile(this.toAbs(relPath));
+    const abs = await this.toSafeReadableAbs(relPath);
+    const bytes = await fs.readFile(abs);
     return new Uint8Array(bytes);
   }
 
   async writeBinary(relPath: string, bytes: Uint8Array): Promise<void> {
-    const abs = this.toAbs(relPath);
-    await fs.mkdir(path.dirname(abs), { recursive: true });
-    await fs.writeFile(abs, bytes);
+    const abs = await this.toSafeWritableAbs(relPath, true);
+    await this.withOwnChange(relPath, async () => {
+      await fs.mkdir(path.dirname(abs), { recursive: true });
+      await fs.writeFile(abs, bytes);
+    });
   }
 
   /** Count markdown files without reading their contents (cheap status probe). */

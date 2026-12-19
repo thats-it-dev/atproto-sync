@@ -84,8 +84,9 @@ export type Op =
       swapCid: string;
     }
   | { kind: 'adopt'; path: string; rkey: string; content: string; cid: string }
-  | { kind: 'deleteRemote'; rkey: string; path: string; swapCid: string }
-  | { kind: 'deleteLocal'; path: string; rkey: string };
+  | { kind: 'deleteRemote'; rkey: string; path: string; swapCid: string; noTombstone?: boolean }
+  | { kind: 'deleteLocal'; path: string; rkey: string }
+  | { kind: 'stashConflict'; path: string };
 
 export function reconcile(
   local: LocalFile[],
@@ -111,7 +112,16 @@ export function reconcile(
     const sorted = [...group].sort((a, b) => (a.rkey < b.rkey ? -1 : 1));
     for (const loser of sorted.slice(1)) {
       loserRkeys.add(loser.rkey);
-      ops.push({ kind: 'deleteRemote', rkey: loser.rkey, path: loser.path, swapCid: loser.cid });
+      // Do not tombstone canonicalization losers: the device that created the
+      // loser must drop its index entry and merge/adopt against the winning
+      // rkey instead of deleting its local copy.
+      ops.push({
+        kind: 'deleteRemote',
+        rkey: loser.rkey,
+        path: loser.path,
+        swapCid: loser.cid,
+        noTombstone: true,
+      });
     }
   }
   remote = remote.filter((n) => !loserRkeys.has(n.rkey));
@@ -126,23 +136,25 @@ export function reconcile(
   const indexByPath = new Map(index.map((e) => [e.path, e]));
   const remoteByPath = new Map(remote.filter((n) => !n.deleted).map((n) => [n.path, n]));
 
-  // Rename detection: an index entry whose file vanished, paired with an
-  // unindexed local file of identical content, is a move — push the new path
-  // onto the same rkey instead of delete+create.
+  // Rename detection: an index entry whose file vanished, paired with a unique
+  // unindexed local file of identical non-empty content, is a move — push the
+  // new path onto the same rkey instead of delete+create.
   const renamedRkeys = new Set<string>();
   const renamedPaths = new Set<string>();
   for (const entry of index) {
     if (localByPath.has(entry.path)) continue;
+    if (entry.baseContent.length === 0) continue;
     const rec = remoteByRkey.get(entry.rkey);
     if (!rec || rec.deleted || rec.cid !== entry.lastCid) continue;
-    const moved = local.find(
+    const matches = local.filter(
       (f) =>
         !indexByPath.has(f.path) &&
         !remoteByPath.has(f.path) &&
         !renamedPaths.has(f.path) &&
         f.content === entry.baseContent
     );
-    if (moved) {
+    if (matches.length === 1) {
+      const moved = matches[0];
       ops.push({
         kind: 'push',
         path: moved.path,
@@ -155,9 +167,20 @@ export function reconcile(
     }
   }
 
-  // Paths whose local file a deleteLocal op will remove this cycle: an
-  // unindexed remote at such a path is pulled (ordered after the delete).
+  // Paths whose local file a deleteLocal or remote-rename op will remove this
+  // cycle: an unindexed remote at such a path is pulled (ordered after).
   const vacatedPaths = new Set<string>();
+  const stashedPaths = new Set<string>();
+  const maybeStashUnindexedOccupant = (targetPath: string, incomingContent: string) => {
+    if (indexByPath.has(targetPath) || renamedPaths.has(targetPath) || stashedPaths.has(targetPath)) {
+      return;
+    }
+    const occupant = localByPath.get(targetPath);
+    if (occupant && occupant.content !== incomingContent) {
+      stashedPaths.add(targetPath);
+      ops.push({ kind: 'stashConflict', path: targetPath });
+    }
+  };
 
   // Indexed notes: the three-way comparison pivots on the index entry.
   for (const entry of index) {
@@ -173,7 +196,9 @@ export function reconcile(
     if (!localFile) {
       // Local file deleted since last sync.
       if (remoteChanged && !rec.deleted) {
-        // Edit wins over local delete: restore the remote edit.
+        // Edit wins over local delete: restore the remote edit (stashing any
+        // unindexed local file sitting at the remote's current path).
+        maybeStashUnindexedOccupant(rec.path, rec.content);
         ops.push({ kind: 'pull', path: rec.path, rkey: entry.rkey, content: rec.content, cid: rec.cid });
       } else if (!rec.deleted) {
         ops.push({ kind: 'deleteRemote', rkey: entry.rkey, path: entry.path, swapCid: rec.cid });
@@ -212,6 +237,9 @@ export function reconcile(
       continue;
     }
     if (!localContentChanged && !localMoved) {
+      if (remoteMoved) {
+        maybeStashUnindexedOccupant(rec.path, rec.content);
+      }
       ops.push({
         kind: 'pull',
         path: rec.path,
@@ -253,10 +281,14 @@ export function reconcile(
       } else if (localMoved) {
         ops.push({ kind: 'push', path: localFile.path, rkey: entry.rkey, content: localFile.content, swapCid: rec.cid });
       } else {
+        maybeStashUnindexedOccupant(rec.path, rec.content);
         ops.push({ kind: 'pull', path: rec.path, rkey: entry.rkey, content: rec.content, cid: rec.cid });
         vacatedPaths.add(entry.path);
       }
       continue;
+    }
+    if (targetPath !== localFile.path) {
+      maybeStashUnindexedOccupant(targetPath, rec.content);
     }
     // Three-way merge, CASing against the remote we merged with.
     ops.push({

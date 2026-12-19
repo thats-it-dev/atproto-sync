@@ -3,10 +3,12 @@
  * replacing the Obsidian plugin's per-vault IndexedDB store. Atomic write via
  * write-to-tmp-then-rename so a mid-write crash never corrupts the index.
  */
+import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import type { IndexStore } from '@atproto-sync/core/sync/engine';
 import type { IndexEntry } from '@atproto-sync/core/sync/reconcile';
+import { AtpsyncError } from './errors';
 
 function isIndexEntry(value: unknown): value is IndexEntry {
   if (typeof value !== 'object' || value === null) return false;
@@ -26,23 +28,47 @@ export class FsIndexStore implements IndexStore {
     let raw: string;
     try {
       raw = await fs.readFile(this.indexPath, 'utf8');
-    } catch {
-      return []; // first run or unreadable -> start fresh
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return []; // first run -> start fresh
+      }
+      throw new AtpsyncError(
+        'ERROR',
+        `Could not read sync index ${this.indexPath}: ${(err as Error).message}.`
+      );
     }
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
     } catch {
-      return [];
+      throw new AtpsyncError(
+        'ERROR',
+        `Corrupted sync index ${this.indexPath}: invalid JSON. Fix or remove the file to resync.`
+      );
     }
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) {
+      throw new AtpsyncError(
+        'ERROR',
+        `Corrupted sync index ${this.indexPath}: expected a JSON array. Fix or remove the file to resync.`
+      );
+    }
     return parsed.filter(isIndexEntry);
   }
 
   async save(entries: IndexEntry[]): Promise<void> {
-    await fs.mkdir(path.dirname(this.indexPath), { recursive: true });
-    const tmp = `${this.indexPath}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(entries, null, 2), 'utf8');
-    await fs.rename(tmp, this.indexPath);
+    await fs.mkdir(path.dirname(this.indexPath), { recursive: true, mode: 0o700 });
+    const tmp = `${this.indexPath}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+    try {
+      await fs.writeFile(tmp, JSON.stringify(entries, null, 2), {
+        encoding: 'utf8',
+        mode: 0o600,
+        flag: 'wx',
+      });
+      await fs.chmod(tmp, 0o600).catch(() => {});
+      await fs.rename(tmp, this.indexPath);
+    } catch (err) {
+      await fs.rm(tmp, { force: true });
+      throw err;
+    }
   }
 }

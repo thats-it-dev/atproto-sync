@@ -3,7 +3,12 @@ import { VAULT_COLLECTION } from '@atproto-sync/core/lexicon/build';
 import type { VaultRecord } from '@atproto-sync/core/lexicon/types';
 import { fromB64, toB64 } from '@atproto-sync/core/crypto/box';
 import { makeCheckValue, verifyCheckValue } from '@atproto-sync/core/crypto/check';
-import { DEFAULT_KDF_PARAMS, deriveMasterKey, generateSalt } from '@atproto-sync/core/crypto/keys';
+import {
+  DEFAULT_KDF_PARAMS,
+  deriveMasterKey,
+  generateSalt,
+  validateKdfParams,
+} from '@atproto-sync/core/crypto/keys';
 import { RealPdsClient } from '@atproto-sync/core/atproto/pds-client';
 import { login } from './login';
 import type AtprotoSyncPlugin from './main';
@@ -36,10 +41,12 @@ export interface VaultInfo {
 /** All vault records on this account. Names are plaintext by design (the chooser needs them). */
 export async function listVaults(plugin: AtprotoSyncPlugin): Promise<VaultInfo[]> {
   const pds = await ensurePdsClient(plugin);
-  return (await pds.listRecords(VAULT_COLLECTION)).map((r) => {
-    const rec = r.value as VaultRecord;
-    return { rkey: r.rkey, name: rec.name, createdAt: rec.createdAt };
-  });
+  return (await pds.listRecords(VAULT_COLLECTION))
+    .filter((r) => typeof r.value === 'object' && r.value !== null && typeof (r.value as VaultRecord).name === 'string')
+    .map((r) => {
+      const rec = r.value as VaultRecord;
+      return { rkey: r.rkey, name: rec.name, createdAt: rec.createdAt };
+    });
 }
 
 export class WrongPassphraseError extends Error {
@@ -79,6 +86,7 @@ export async function createVault(
   const rkey = `vault${Date.now().toString(36)}`;
   await pds.putRecord(VAULT_COLLECTION, rkey, record, null);
   s.vaultRkey = rkey;
+  s.vaultOwnerDid = pds.did;
   s.masterKeyB64 = await toB64(master);
   s.setupIncomplete = false;
   await plugin.saveSettings();
@@ -94,8 +102,29 @@ export async function unlockVault(
   const s = plugin.settings;
   const record = await pds.getRecord(VAULT_COLLECTION, rkey);
   if (!record) throw new Error('That vault no longer exists on your account.');
-  const rec = record.value as VaultRecord;
-  const master = await deriveMasterKey(passphrase, await fromB64(rec.kdf.saltB64), {
+  const rec = record.value as Partial<VaultRecord> | null;
+  if (!rec || typeof rec !== 'object') {
+    throw new Error('Vault record is malformed.');
+  }
+  if (rec.formatVersion !== 1) {
+    throw new Error(
+      `Unsupported vault formatVersion: ${String(rec.formatVersion)}. Please update ATProto Sync.`
+    );
+  }
+  if (
+    !rec.kdf ||
+    typeof rec.kdf !== 'object' ||
+    typeof rec.kdf.saltB64 !== 'string' ||
+    !rec.checkValue ||
+    typeof rec.checkValue !== 'object' ||
+    typeof rec.checkValue.nonce !== 'string' ||
+    typeof rec.checkValue.ciphertext !== 'string'
+  ) {
+    throw new Error('Vault record is missing required encryption metadata.');
+  }
+  const salt = await fromB64(rec.kdf.saltB64);
+  validateKdfParams(rec.kdf, salt);
+  const master = await deriveMasterKey(passphrase, salt, {
     opsLimit: rec.kdf.opsLimit,
     memLimit: rec.kdf.memLimit,
   });
@@ -108,6 +137,7 @@ export async function unlockVault(
   );
   if (!ok) throw new WrongPassphraseError();
   s.vaultRkey = rkey;
+  s.vaultOwnerDid = pds.did;
   s.masterKeyB64 = await toB64(master);
   s.setupIncomplete = false;
   await plugin.saveSettings();

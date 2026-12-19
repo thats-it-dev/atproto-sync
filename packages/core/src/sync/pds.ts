@@ -29,6 +29,12 @@ export interface PdsClient {
   getBlob(ref: string): Promise<Uint8Array>;
   /** Max blob size in bytes accepted by this host. */
   getBlobLimit(): Promise<number>;
+  /**
+   * Optional lightweight check returning the repo's current commit rev/cid
+   * (e.g. com.atproto.sync.getLatestCommit). Allows SyncEngine to skip
+   * listRecords completely on idle polls when neither remote nor local changed.
+   */
+  getLatestCommit?(): Promise<string>;
 }
 
 export class BlobTooLargeError extends Error {

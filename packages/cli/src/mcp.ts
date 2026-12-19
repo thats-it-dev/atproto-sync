@@ -1,6 +1,7 @@
 /** MCP server over stdio exposing the same command functions as the CLI. */
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { VALID_SLUG_RE } from '@atproto-sync/core/publish/frontmatter';
 import { z } from 'zod';
 import type { CommandDeps } from './commands/context';
 import { startCommand, stopCommand, type StartDeps } from './commands/daemon-control';
@@ -66,9 +67,13 @@ export function createMcpServer(deps: CommandDeps, ctl: StartDeps): McpServer {
         'Mark a vault note as public (plaintext on the PDS, addressable by slug) and sync. Public notes and the attachments they embed become visible to anyone with the link.',
       inputSchema: {
         path: z.string().describe('Vault-relative path of the markdown note, e.g. "blog/my-post.md".'),
-        slug: z.string().optional().describe('Public URL slug. Defaults to the note title.'),
+        slug: z
+          .string()
+          .regex(VALID_SLUG_RE, 'Slug must be 1-128 ASCII letters, numbers, hyphens, or underscores.')
+          .optional()
+          .describe('Public URL slug. Defaults to the note title.'),
       },
-      annotations: { readOnlyHint: false, openWorldHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     },
     ({ path, slug }) => respond(() => publishCommand(deps, { path, slug, makePublic: true }), renderPublish)
   );

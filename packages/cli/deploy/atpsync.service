@@ -19,6 +19,9 @@ Restart=on-failure
 RestartSec=10
 # SIGTERM lets an in-flight sync finish before the daemon exits.
 TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
 
 [Install]
 WantedBy=default.target

@@ -14,10 +14,11 @@
     "@atproto-sync/core": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.32.1",
     "cborg": "^6.1.3",
+    "ws": "^8.22.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/ws": "^8.18.2",
-    "ws": "^8.22.0"
+    "esbuild": "^0.28.2"
   }
 }

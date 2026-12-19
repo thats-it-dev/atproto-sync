@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { chmodSync, readFileSync } from 'node:fs';
 import esbuild from 'esbuild';
 
 const { version } = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
@@ -14,3 +14,5 @@ await esbuild.build({
   define: { __ATPSYNC_VERSION__: JSON.stringify(version) },
   logLevel: 'info',
 });
+
+chmodSync('dist/atpsync.cjs', 0o755);

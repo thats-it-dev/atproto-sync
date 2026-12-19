@@ -5,10 +5,27 @@
  * (app password), the vault binding (vaultRkey), and the cached master key.
  * The sync index itself lives per-vault at <vault>/.atpsync/index.json.
  */
+import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { z } from 'zod';
 import { AtpsyncError } from './errors';
+
+const ConfigFileSchema = z
+  .object({
+    identifier: z.string().optional(),
+    appPassword: z.string().optional(),
+    pdsUrlOverride: z.string().optional(),
+    vaultRkey: z.string().optional(),
+    masterKeyB64: z.string().optional(),
+    vaultDir: z.string().optional(),
+    ignorePatterns: z.array(z.string()).optional(),
+    syncIntervalMinutes: z.number().finite().positive().optional(),
+    remote: z.enum(['subscribe', 'poll']).optional(),
+    lastSyncAt: z.string().optional(),
+  })
+  .passthrough();
 
 export interface AtpsyncConfig {
   /** ATProto handle, e.g. you.bsky.social */
@@ -73,23 +90,29 @@ export async function loadConfig(): Promise<AtpsyncConfig> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch (err) {
-    throw new AtpsyncError('ERROR', `Could not read ${p}: ${(err as Error).message}. Fix or remove the file.`);
+  } catch {
+    // Never include V8's JSON.parse error snippet, which may echo secrets from the file.
+    throw new AtpsyncError('ERROR', `Could not read ${p}: invalid JSON syntax. Fix or remove the file.`);
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new AtpsyncError('ERROR', `Could not read ${p}: not a JSON object. Fix or remove the file.`);
   }
-  return { ...DEFAULT_CONFIG, ...(parsed as Partial<AtpsyncConfig>) };
+  const checked = ConfigFileSchema.safeParse(parsed);
+  if (!checked.success) {
+    const summary = checked.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ');
+    throw new AtpsyncError('ERROR', `Could not read ${p}: invalid config (${summary}). Fix or remove the file.`);
+  }
+  return { ...DEFAULT_CONFIG, ...checked.data };
 }
 
 /** Atomic write (temp file + rename), mode 0600, so a crash or a concurrent reader never sees a partial file. */
 export async function saveConfig(cfg: AtpsyncConfig): Promise<void> {
-  await fs.mkdir(configDir(), { recursive: true });
+  await fs.mkdir(configDir(), { recursive: true, mode: 0o700 });
   const p = configPath();
   // Unique per writer: the daemon, a one-shot command and setup may save at the same time.
-  const tmp = `${p}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
+  const tmp = `${p}.tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
   try {
-    await fs.writeFile(tmp, JSON.stringify(cfg, null, 2), { encoding: 'utf8', mode: 0o600 });
+    await fs.writeFile(tmp, JSON.stringify(cfg, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     await fs.chmod(tmp, 0o600);
     await fs.rename(tmp, p);
   } catch (err) {

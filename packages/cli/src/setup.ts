@@ -8,7 +8,7 @@ import { VAULT_COLLECTION } from '@atproto-sync/core/lexicon/build';
 import type { VaultRecord } from '@atproto-sync/core/lexicon/types';
 import { fromB64, toB64 } from '@atproto-sync/core/crypto/box';
 import { makeCheckValue, verifyCheckValue } from '@atproto-sync/core/crypto/check';
-import { DEFAULT_KDF_PARAMS, deriveMasterKey, generateSalt } from '@atproto-sync/core/crypto/keys';
+import { DEFAULT_KDF_PARAMS, deriveMasterKey, generateSalt, validateKdfParams } from '@atproto-sync/core/crypto/keys';
 import type { PdsClient } from '@atproto-sync/core/sync/pds';
 import { login as realLogin } from '@atproto-sync/core/atproto/pds-client';
 import { ensureVaultDir, expandVaultPath, loadConfig, saveConfig } from './config';
@@ -76,7 +76,15 @@ export async function unlockVault(
   const record = await pds.getRecord(VAULT_COLLECTION, rkey);
   if (!record) throw new Error('That vault no longer exists on your account.');
   const rec = record.value as VaultRecord;
-  const master = await deriveMasterKey(passphrase, await fromB64(rec.kdf.saltB64), {
+  if (rec?.formatVersion !== 1) {
+    throw new Error(`Unsupported vault formatVersion: ${String(rec?.formatVersion)}`);
+  }
+  if (!rec.kdf || typeof rec.kdf.saltB64 !== 'string') {
+    throw new Error('Malformed vault record: missing KDF parameters.');
+  }
+  const salt = await fromB64(rec.kdf.saltB64);
+  validateKdfParams(rec.kdf, salt);
+  const master = await deriveMasterKey(passphrase, salt, {
     opsLimit: rec.kdf.opsLimit,
     memLimit: rec.kdf.memLimit,
   });
@@ -146,9 +154,22 @@ export async function runSetup(io: SetupIO, deps: SetupDeps = defaultDeps): Prom
     return io.input(title, undefined, { secret });
   };
 
-  let identifier = cfg.identifier.trim();
-  if (!identifier) identifier = (await ask('ATProto handle (e.g. you.bsky.social)', 'ATPSYNC_HANDLE')) ?? '';
-  let appPassword = cfg.appPassword;
+  const savedIdentifier = cfg.identifier.trim();
+  let identifier = savedIdentifier;
+  if (io.hasUI) {
+    const prompt = savedIdentifier
+      ? `ATProto handle (Enter for ${savedIdentifier})`
+      : 'ATProto handle (e.g. you.bsky.social)';
+    const answer = await io.input(prompt, savedIdentifier || undefined);
+    const trimmed = answer?.trim();
+    if (trimmed) identifier = trimmed;
+  } else if (!identifier) {
+    identifier = (await ask('ATProto handle (e.g. you.bsky.social)', 'ATPSYNC_HANDLE')) ?? '';
+  } else if (process.env.ATPSYNC_HANDLE?.trim()) {
+    identifier = process.env.ATPSYNC_HANDLE.trim();
+  }
+  const switchedAccount = Boolean(savedIdentifier && identifier !== savedIdentifier);
+  let appPassword = switchedAccount ? '' : cfg.appPassword;
   if (!appPassword) {
     appPassword =
       (await ask('App password for that handle (create one in your PDS app-password settings)', 'ATPSYNC_APP_PASSWORD', true)) ?? '';
@@ -159,10 +180,9 @@ export async function runSetup(io: SetupIO, deps: SetupDeps = defaultDeps): Prom
       'setup needs both a handle and an app password (answer the prompts, or set ATPSYNC_HANDLE / ATPSYNC_APP_PASSWORD when headless).'
     );
   }
-  const passwordWasStored = appPassword === cfg.appPassword;
+  const passwordWasStored = !switchedAccount && appPassword === cfg.appPassword;
 
   const vaultDir = await chooseVaultDir(io, cfg.vaultDir);
-  await ensureVaultDir(vaultDir);
 
   io.notify('ATProto Sync: signing in…', 'info');
   const authError = (err: unknown) =>
@@ -193,6 +213,9 @@ export async function runSetup(io: SetupIO, deps: SetupDeps = defaultDeps): Prom
       throw isAuthError(err2) ? authError(err2) : err2;
     }
   }
+
+  // Defer vault directory creation until after auth succeeds.
+  await ensureVaultDir(vaultDir);
 
   const vaults = await listVaults(pds);
   const defaultName = path.basename(vaultDir);
@@ -243,7 +266,9 @@ export async function runSetup(io: SetupIO, deps: SetupDeps = defaultDeps): Prom
     masterKeyB64 = r.masterKeyB64;
   }
 
-  await saveConfig({ ...cfg, identifier, appPassword, vaultRkey, masterKeyB64, vaultDir });
+  // Re-read config right before saving so concurrent edits (e.g. ignorePatterns) are not clobbered.
+  const latest = await loadConfig();
+  await saveConfig({ ...latest, identifier, appPassword, vaultRkey, masterKeyB64, vaultDir });
   io.notify(
     `ATProto Sync: signed in as ${identifier}, bound "${vaultDir}" to vault "${vaultRkey}". Run \`atpsync start\` to sync in the background.`,
     'info'

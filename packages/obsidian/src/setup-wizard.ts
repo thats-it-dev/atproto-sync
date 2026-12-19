@@ -1,4 +1,4 @@
-import { App, Modal, Notice, Setting } from 'obsidian';
+import { App, Modal, Notice, Platform, Setting } from 'obsidian';
 import { login } from './login';
 import {
   VaultInfo,
@@ -20,10 +20,14 @@ export class SetupWizard extends Modal {
   private handle = '';
   private appPassword = '';
   private passphrase = '';
+  private confirmPassphrase = '';
   private useAppPassword = false;
   private busy = false;
   private busyMessage: string | null = null;
+  private closed = false;
   private vaults: VaultInfo[] | null = null;
+  private vaultsLoading = false;
+  private vaultsError: string | null = null;
   private targetVault: VaultInfo | null = null;
   private authUrl: string | null = null;
   private offAuthChanged: (() => void) | null = null;
@@ -37,6 +41,7 @@ export class SetupWizard extends Modal {
   }
 
   onOpen(): void {
+    this.closed = false;
     this.plugin.activeWizard = this;
     this.contentEl.addClass('atproto-sync-wizard');
     const s = this.plugin.settings;
@@ -44,12 +49,18 @@ export class SetupWizard extends Modal {
     else if (hasAuth(s)) this.step = 'passphrase';
     // OAuth completes out-of-band via the protocol handler; reflect its progress.
     this.offAuthChanged = this.plugin.onAuthChanged((phase) => {
+      if (this.closed) return;
       if (this.step !== 'login' && this.step !== 'browser') return;
       if (phase === 'pending') {
         this.busyMessage = 'Completing sign-in…';
       } else {
         this.busyMessage = null;
-        if (phase === 'complete') this.step = 'passphrase';
+        if (phase === 'complete') {
+          this.vaults = null;
+          this.vaultsError = null;
+          this.vaultsLoading = false;
+          this.step = 'passphrase';
+        }
       }
       this.render();
     });
@@ -57,17 +68,23 @@ export class SetupWizard extends Modal {
   }
 
   onClose(): void {
+    this.closed = true;
+    this.appPassword = '';
+    this.passphrase = '';
+    this.confirmPassphrase = '';
     if (this.plugin.activeWizard === this) this.plugin.activeWizard = null;
     this.offAuthChanged?.();
+    this.offAuthChanged = null;
     this.contentEl.empty();
     // Abandoned after signing in but before the passphrase: roll the auth
     // back so a half-setup never masquerades as a working sync.
     const s = this.plugin.settings;
     if (hasAuth(s) && (!s.masterKeyB64 || !s.vaultRkey)) {
+      const hint = Platform.isMobileApp
+        ? 'Open Settings → ATProto Sync to finish.'
+        : 'Click the status bar icon to finish.';
       void this.plugin.wipeAuth().then(() => {
-        new Notice(
-          'ATProto Sync: setup incomplete — you were signed out. Click the status bar icon to finish.'
-        );
+        new Notice(`ATProto Sync: setup incomplete — you were signed out. ${hint}`);
       });
     }
   }
@@ -87,6 +104,7 @@ export class SetupWizard extends Modal {
   }
 
   private render(): void {
+    if (this.closed) return;
     const { contentEl } = this;
     contentEl.empty();
     contentEl.createEl('h2', { text: this.stepTitle() });
@@ -105,7 +123,7 @@ export class SetupWizard extends Modal {
 
   /** Run an async transition with a spinner shown and inputs disabled. */
   private async withBusy(message: string, fn: () => Promise<void>): Promise<void> {
-    if (this.busy) return;
+    if (this.busy || this.closed) return;
     this.busy = true;
     this.busyMessage = message;
     this.render();
@@ -206,8 +224,10 @@ export class SetupWizard extends Modal {
     createLinkButton(contentEl, this.authUrl!, 'Open login page');
 
     const back = contentEl.createEl('p');
-    const backLink = back.createEl('a', { text: 'Back' });
-    backLink.addEventListener('click', () => {
+    const backLink = back.createEl('a', { text: 'Back', href: '#' });
+    backLink.setAttr('role', 'button');
+    backLink.addEventListener('click', (e) => {
+      e.preventDefault();
       this.step = 'login';
       this.render();
     });
@@ -218,21 +238,27 @@ export class SetupWizard extends Modal {
       new Notice('ATProto Sync: enter your handle and app password.');
       return;
     }
+    const handle = this.handle;
+    const password = this.appPassword;
     await this.withBusy('Signing in…', async () => {
       try {
         const s = this.plugin.settings;
         const client = await login({
-          identifier: this.handle,
-          password: this.appPassword,
+          identifier: handle,
+          password,
           pdsUrl: s.pdsUrlOverride || undefined,
         });
-        if (s.authDid) await this.plugin.oauth.logout(s.authDid).catch(() => {});
-        s.authDid = '';
+        await this.plugin.signOut();
+        await this.plugin.resetIfDifferentAccount(client.did);
         this.plugin.pdsClient = client;
-        s.identifier = this.handle;
-        s.appPassword = this.appPassword;
+        s.identifier = handle;
+        s.appPassword = password;
         s.authMode = 'app-password';
+        this.appPassword = '';
         await this.plugin.saveSettings();
+        this.vaults = null;
+        this.vaultsError = null;
+        this.vaultsLoading = false;
         this.step = 'passphrase';
       } catch (err) {
         new Notice(`ATProto Sync: login failed — ${err instanceof Error ? err.message : err}`);
@@ -240,23 +266,49 @@ export class SetupWizard extends Modal {
     });
   }
 
-  // ── Step 2: passphrase ───────────────────────────────────────────────────
+  // ── Step 3: passphrase ───────────────────────────────────────────────────
   private renderPassphrase(): void {
     const { contentEl } = this;
 
     if (this.vaults === null) {
-      createBusyRow(contentEl, 'Checking your account…');
-      void listVaults(this.plugin)
-        .then((vaults) => {
-          this.vaults = vaults;
-          // Folder name is the vault identity: bind to the match by default.
-          this.targetVault =
-            vaults.find((v) => v.name === this.plugin.app.vault.getName()) ?? null;
-          this.render();
-        })
-        .catch((err) => {
-          new Notice(`ATProto Sync: ${err instanceof Error ? err.message : err}`);
+      if (this.vaultsError) {
+        contentEl.createEl('p', {
+          text: `Could not check your account: ${this.vaultsError}`,
+          cls: 'mod-warning',
         });
+        new Setting(contentEl).addButton((b) =>
+          b
+            .setButtonText('Retry')
+            .setCta()
+            .onClick(() => {
+              this.vaultsError = null;
+              this.vaultsLoading = false;
+              this.render();
+            })
+        );
+        return;
+      }
+
+      createBusyRow(contentEl, 'Checking your account…');
+      if (!this.vaultsLoading) {
+        this.vaultsLoading = true;
+        void listVaults(this.plugin)
+          .then((vaults) => {
+            this.vaultsLoading = false;
+            if (this.closed) return;
+            this.vaults = vaults;
+            // Folder name is the vault identity: bind to the match by default.
+            this.targetVault =
+              vaults.find((v) => v.name === this.plugin.app.vault.getName()) ?? null;
+            this.render();
+          })
+          .catch((err) => {
+            this.vaultsLoading = false;
+            if (this.closed) return;
+            this.vaultsError = err instanceof Error ? err.message : String(err);
+            this.render();
+          });
+      }
       return;
     }
 
@@ -276,9 +328,19 @@ export class SetupWizard extends Modal {
       t.inputEl.type = 'password';
       t.setValue(this.passphrase).onChange((v) => (this.passphrase = v));
       t.inputEl.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') void this.submitPassphrase();
+        if (e.key === 'Enter' && this.targetVault) void this.submitPassphrase();
       });
     });
+
+    if (!this.targetVault) {
+      new Setting(contentEl).setName('Confirm passphrase').addText((t) => {
+        t.inputEl.type = 'password';
+        t.setValue(this.confirmPassphrase).onChange((v) => (this.confirmPassphrase = v));
+        t.inputEl.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') void this.submitPassphrase();
+        });
+      });
+    }
 
     new Setting(contentEl).addButton((b) =>
       b
@@ -294,13 +356,20 @@ export class SetupWizard extends Modal {
       return;
     }
     const target = this.targetVault;
+    if (!target && this.passphrase !== this.confirmPassphrase) {
+      new Notice('ATProto Sync: passphrases do not match.');
+      return;
+    }
+    const passphrase = this.passphrase;
     await this.withBusy(target ? 'Unlocking your vault…' : 'Creating your vault…', async () => {
       try {
         if (target) {
-          await unlockVault(this.plugin, target.rkey, this.passphrase);
+          await unlockVault(this.plugin, target.rkey, passphrase);
         } else {
-          await createVault(this.plugin, this.plugin.app.vault.getName(), this.passphrase);
+          await createVault(this.plugin, this.plugin.app.vault.getName(), passphrase);
         }
+        this.passphrase = '';
+        this.confirmPassphrase = '';
         this.step = 'done';
         await this.plugin.initEngine();
       } catch (err) {
@@ -313,11 +382,14 @@ export class SetupWizard extends Modal {
     });
   }
 
-  // ── Step 3: done ─────────────────────────────────────────────────────────
+  // ── Step 4: done ─────────────────────────────────────────────────────────
   private renderDone(): void {
     const { contentEl } = this;
+    const statusHint = Platform.isMobileApp
+      ? 'Use the “Sync now” command or Settings → ATProto Sync to manage sync.'
+      : 'The status bar shows sync state; everything else lives in Settings → ATProto Sync.';
     contentEl.createEl('p', {
-      text: 'ATProto Sync is syncing this vault, end-to-end encrypted. The status bar shows sync state; everything else lives in Settings → ATProto Sync.',
+      text: `ATProto Sync is syncing this vault, end-to-end encrypted. ${statusHint}`,
     });
     new Setting(contentEl).addButton((b) =>
       b.setButtonText('Done').setCta().onClick(() => this.close())

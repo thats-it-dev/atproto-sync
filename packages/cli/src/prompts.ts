@@ -8,18 +8,48 @@ function readSecret(prompt: string): Promise<string> {
   return new Promise((resolve, reject) => {
     output.write(prompt);
     let buf = '';
+    let finished = false;
+    let escState: 'none' | 'esc' | 'csi' | 'ss3' = 'none';
     const wasRaw = input.isRaw;
     input.setRawMode?.(true);
     input.setEncoding('utf8');
     input.resume();
     const finish = () => {
+      if (finished) return;
+      finished = true;
       input.off('data', onData);
+      input.off('end', onEof);
+      input.off('close', onEof);
       input.setRawMode?.(wasRaw ?? false);
       input.pause();
       output.write('\n');
     };
+    const onEof = () => {
+      finish();
+      reject(new Error('setup aborted'));
+    };
     const onData = (chunk: string) => {
       for (const ch of chunk) {
+        if (escState === 'esc') {
+          if (ch === '[') escState = 'csi';
+          else if (ch === 'O') escState = 'ss3';
+          else escState = 'none';
+          continue;
+        }
+        if (escState === 'csi') {
+          // CSI parameters are 0x30-0x3F, intermediates 0x20-0x2F, final byte 0x40-0x7E.
+          const code = ch.charCodeAt(0);
+          if (code >= 0x40 && code <= 0x7e) escState = 'none';
+          continue;
+        }
+        if (escState === 'ss3') {
+          escState = 'none';
+          continue;
+        }
+        if (ch === '\x1b') {
+          escState = 'esc';
+          continue;
+        }
         if (ch === '\r' || ch === '\n') {
           finish();
           resolve(buf);
@@ -30,11 +60,22 @@ function readSecret(prompt: string): Promise<string> {
           reject(new Error('setup aborted'));
           return;
         }
-        if (ch === '\u007f' || ch === '\b') buf = buf.slice(0, -1);
-        else buf += ch;
+        if (ch === '\u0004') {
+          finish();
+          if (buf.length > 0) resolve(buf);
+          else reject(new Error('setup aborted'));
+          return;
+        }
+        if (ch === '\u007f' || ch === '\b') {
+          buf = Array.from(buf).slice(0, -1).join('');
+        } else if (ch >= ' ') {
+          buf += ch;
+        }
       }
     };
     input.on('data', onData);
+    input.once('end', onEof);
+    input.once('close', onEof);
   });
 }
 

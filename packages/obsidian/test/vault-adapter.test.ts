@@ -1,29 +1,86 @@
-import { describe, it, expect } from 'vitest';
-// `obsidian` ships types only; vitest.config.mts aliases it to tests/obsidian/obsidian-stub.ts.
+import { describe, it, expect, vi } from 'vitest';
+// `obsidian` ships types only; vitest.config.mts aliases it to test/obsidian-stub.ts.
 import { TFile, TFolder } from 'obsidian';
 import { ObsidianVaultAdapter } from '../src/vault-adapter';
 
-const tfile = (path: string) => Object.assign(new TFile(), { path });
+const tfile = (path: string, opts: { size?: number; mtime?: number } = {}) => {
+  const ext = path.includes('.') ? path.split('.').pop()! : '';
+  const base = (path.split('/').pop() ?? path).replace(/\.[^.]+$/, '');
+  return Object.assign(new TFile(), {
+    path,
+    extension: ext,
+    basename: base,
+    stat: { size: opts.size ?? 10, mtime: opts.mtime ?? 1000, ctime: 1000 },
+  });
+};
 const tfolder = (path: string) => Object.assign(new TFolder(), { path });
 
 /** Minimal vault: a set of file paths plus hidden files; folders are implied by paths. */
-function fakeApp(files: string[], hidden: string[] = []) {
+function fakeApp(
+  files: string[],
+  hidden: string[] = [],
+  opts: { configDir?: string; contents?: Record<string, string>; binaries?: Record<string, Uint8Array> } = {}
+) {
   const all = new Set([...files, ...hidden]);
   const trashed: string[] = [];
-  // Folders persist after their last file goes, as in a real vault.
+  const created: Record<string, string> = {};
+  const modified: Record<string, string> = {};
+  const contents = { ...(opts.contents ?? {}) };
+  const binaries = { ...(opts.binaries ?? {}) };
+
   const folderSet = new Set<string>();
   for (const f of all) {
     const parts = f.split('/');
     for (let i = 1; i < parts.length; i++) folderSet.add(parts.slice(0, i).join('/'));
   }
-  const folders = () => folderSet;
+
+  const readSpy = vi.fn(async (file: TFile) => contents[file.path] ?? '');
+  const cachedReadSpy = vi.fn(async () => {
+    throw new Error('cachedRead should not be called');
+  });
+  const readBinarySpy = vi.fn(async (file: TFile) => {
+    const bytes = binaries[file.path] ?? new Uint8Array([1, 2, 3]);
+    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  });
+
   const app = {
     vault: {
+      configDir: opts.configDir ?? '.obsidian',
       getAbstractFileByPath(p: string) {
         if (p === '' || p === '/') return tfolder('/');
-        if (all.has(p)) return tfile(p);
-        if (folders().has(p)) return tfolder(p);
+        if (all.has(p)) return tfile(p, { size: binaries[p]?.byteLength ?? 10 });
+        if (folderSet.has(p)) return tfolder(p);
         return null;
+      },
+      getMarkdownFiles() {
+        return [...files]
+          .filter((p) => p.toLowerCase().endsWith('.md'))
+          .map((p) => tfile(p));
+      },
+      getFiles() {
+        return [...files].map((p) => tfile(p, { size: binaries[p]?.byteLength ?? 10 }));
+      },
+      read: readSpy,
+      cachedRead: cachedReadSpy,
+      readBinary: readBinarySpy,
+      async modify(file: TFile, content: string) {
+        modified[file.path] = content;
+        contents[file.path] = content;
+      },
+      async create(path: string, content: string) {
+        all.add(path);
+        created[path] = content;
+        contents[path] = content;
+      },
+      async modifyBinary(file: TFile, buf: ArrayBuffer) {
+        binaries[file.path] = new Uint8Array(buf);
+      },
+      async createBinary(path: string, buf: ArrayBuffer) {
+        all.add(path);
+        binaries[path] = new Uint8Array(buf);
+      },
+      async createFolder(dir: string) {
+        folderSet.add(dir);
       },
       adapter: {
         async list(dir: string) {
@@ -52,10 +109,110 @@ function fakeApp(files: string[], hidden: string[] = []) {
       },
     },
   };
-  return { app, trashed, all };
+  return { app, trashed, all, created, modified, readSpy, cachedReadSpy, readBinarySpy };
 }
 
-describe('ObsidianVaultAdapter.remove', () => {
+describe('ObsidianVaultAdapter path safety & folder guards', () => {
+  it('rejects path traversal, backslashes, .obsidian, and custom configDir on all mutating/binary methods', async () => {
+    const { app } = fakeApp(['ok.md'], [], { configDir: '.obsidian-work' });
+    const adapter = new ObsidianVaultAdapter(app as never, () => []);
+    const badPaths = [
+      '../escape.md',
+      'sub/../../escape.md',
+      'a\\b.md',
+      '/abs.md',
+      '.obsidian/plugins/x/main.js',
+      '.obsidian-work/app.json',
+      '.git/config',
+    ];
+    for (const p of badPaths) {
+      await expect(adapter.write(p, 'x')).rejects.toThrow(/Unsafe vault path/);
+      await expect(adapter.writeBinary(p, new Uint8Array([1]))).rejects.toThrow(/Unsafe vault path/);
+      await expect(adapter.remove(p)).rejects.toThrow(/Unsafe vault path/);
+      await expect(adapter.readBinary(p)).rejects.toThrow(/Unsafe vault path/);
+    }
+  });
+
+  it('never trashes a TFolder in remove()', async () => {
+    const { app, trashed } = fakeApp(['Projects/note.md']);
+    const adapter = new ObsidianVaultAdapter(app as never, () => []);
+    await adapter.remove('Projects');
+    expect(trashed).toEqual([]);
+  });
+
+  it('throws a clear error if write() or writeBinary() targets an existing TFolder', async () => {
+    const { app } = fakeApp(['Projects/note.md']);
+    const adapter = new ObsidianVaultAdapter(app as never, () => []);
+    await expect(adapter.write('Projects', 'hello')).rejects.toThrow(/folder exists/);
+    await expect(adapter.writeBinary('Projects', new Uint8Array([1]))).rejects.toThrow(
+      /folder exists/
+    );
+  });
+});
+
+describe('ObsidianVaultAdapter.readAll', () => {
+  it('uses vault.read instead of vault.cachedRead', async () => {
+    const { app, readSpy, cachedReadSpy } = fakeApp(['a.md', 'b.md'], [], {
+      contents: { 'a.md': 'alpha', 'b.md': 'beta' },
+    });
+    const adapter = new ObsidianVaultAdapter(app as never, () => []);
+    const files = await adapter.readAll();
+    expect(files).toEqual([
+      { path: 'a.md', content: 'alpha' },
+      { path: 'b.md', content: 'beta' },
+    ]);
+    expect(readSpy).toHaveBeenCalledTimes(2);
+    expect(cachedReadSpy).not.toHaveBeenCalled();
+
+    // Second readAll() with unchanged mtime/size serves from noteCache (0 extra vault.read calls).
+    const files2 = await adapter.readAll();
+    expect(files2).toEqual(files);
+    expect(readSpy).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('ObsidianVaultAdapter.readAllAttachments', () => {
+  it('skips reading/hashing files larger than maxBytes and skips .MD case-insensitively', async () => {
+    const small = new Uint8Array([1, 2, 3, 4]);
+    const huge = new Uint8Array(500);
+    const { app, readBinarySpy } = fakeApp(['note.MD', 'small.png', 'huge.bin'], [], {
+      binaries: { 'small.png': small, 'huge.bin': huge },
+    });
+    const adapter = new ObsidianVaultAdapter(app as never, () => []);
+    const atts = await adapter.readAllAttachments(100);
+    expect(atts).toHaveLength(2);
+    const smallAtt = atts.find((a) => a.path === 'small.png')!;
+    const hugeAtt = atts.find((a) => a.path === 'huge.bin')!;
+    expect(smallAtt.hash).toMatch(/^[a-f0-9]{64}$/);
+    expect(smallAtt.size).toBe(4);
+    expect(hugeAtt.hash).toBe('');
+    expect(hugeAtt.size).toBe(500);
+    // readBinary was only called for small.png, never for huge.bin or note.MD.
+    expect(readBinarySpy).toHaveBeenCalledTimes(1);
+    expect(readBinarySpy.mock.calls[0][0].path).toBe('small.png');
+  });
+
+  it('evicts deleted files from hashCache on subsequent passes', async () => {
+    const small = new Uint8Array([9, 8, 7]);
+    const files = ['a.png'];
+    const { app, readBinarySpy } = fakeApp(files, [], { binaries: { 'a.png': small } });
+    const adapter = new ObsidianVaultAdapter(app as never, () => []);
+    await adapter.readAllAttachments();
+    expect(readBinarySpy).toHaveBeenCalledTimes(1);
+    // Second pass hits cache.
+    await adapter.readAllAttachments();
+    expect(readBinarySpy).toHaveBeenCalledTimes(1);
+    // Remove a.png from vault listing so cache entry is evicted.
+    files.length = 0;
+    await adapter.readAllAttachments();
+    // Re-add a.png; cache was evicted so it must re-hash.
+    files.push('a.png');
+    await adapter.readAllAttachments();
+    expect(readBinarySpy).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('ObsidianVaultAdapter.remove & pruneEmptyFolders', () => {
   it('trashes the file and then every folder it left empty, stopping at a non-empty one', async () => {
     const { app, trashed } = fakeApp(['A/B/C/x.md', 'A/keep.md']);
     const adapter = new ObsidianVaultAdapter(app as never, () => []);
@@ -63,11 +220,20 @@ describe('ObsidianVaultAdapter.remove', () => {
     expect(trashed).toEqual(['A/B/C/x.md', 'A/B/C', 'A/B']);
   });
 
-  it('treats a folder holding only hidden files as empty and never touches the root', async () => {
-    const { app, trashed } = fakeApp(['Old/n.md'], ['Old/.DS_Store']);
+  it('treats a folder holding only OS junk files (.DS_Store, Thumbs.db) as empty and never touches the root', async () => {
+    const { app, trashed } = fakeApp(['Old/n.md'], ['Old/.DS_Store', 'Old/Thumbs.db']);
     const adapter = new ObsidianVaultAdapter(app as never, () => []);
     await adapter.remove('Old/n.md');
     expect(trashed).toEqual(['Old/n.md', 'Old']);
+  });
+
+  it('keeps folders containing non-junk dotfiles like .gitignore, .env, or .nomedia', async () => {
+    for (const dotfile of ['.gitignore', '.env', '.nomedia']) {
+      const { app, trashed } = fakeApp(['Keep/n.md'], [`Keep/${dotfile}`]);
+      const adapter = new ObsidianVaultAdapter(app as never, () => []);
+      await adapter.remove('Keep/n.md');
+      expect(trashed).toEqual(['Keep/n.md']);
+    }
   });
 
   it('keeps a folder that still has a subfolder (even a hidden one)', async () => {
@@ -84,6 +250,29 @@ describe('ObsidianVaultAdapter.remove', () => {
     const adapter = new ObsidianVaultAdapter(app as never, () => []);
     await adapter.remove('Empty/x.md');
     expect(trashed).toEqual(['Empty']);
+  });
+});
+
+describe('ObsidianVaultAdapter self-write suppression', () => {
+  it('marks paths written/removed by the adapter as own changes for the TTL window', async () => {
+    vi.useFakeTimers();
+    try {
+      const { app } = fakeApp(['note.md']);
+      const adapter = new ObsidianVaultAdapter(app as never, () => [], 3000);
+      expect(adapter.isOwnChange('note.md')).toBe(false);
+
+      await adapter.write('note.md', 'synced');
+      expect(adapter.isOwnChange('note.md')).toBe(true);
+      expect(adapter.isOwnChange('other.md')).toBe(false);
+
+      vi.advanceTimersByTime(3001);
+      expect(adapter.isOwnChange('note.md')).toBe(false);
+
+      await adapter.remove('note.md');
+      expect(adapter.isOwnChange('note.md')).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

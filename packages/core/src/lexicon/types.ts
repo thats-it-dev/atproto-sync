@@ -1,16 +1,18 @@
 /** TypeScript mirrors of the lexicons/app/notesky/*.json schemas. */
 
 export interface EncryptedContent {
+  $type?: 'app.notesky.note#encrypted';
   keyId: string;
-  /** base64: per-note key wrapped by master key */
+  /** base64url (unpadded): per-note key wrapped by master key */
   wrappedKey: string;
   keyNonce: string;
   contentNonce: string;
-  /** base64: XChaCha20-Poly1305 over JSON {path, title, body} */
+  /** base64url (unpadded): XChaCha20-Poly1305 over JSON {path, title, body} */
   ciphertext: string;
 }
 
 export interface PlaintextContent {
+  $type?: 'app.notesky.note#plaintext';
   path: string;
   title: string;
   slug: string;
@@ -71,20 +73,22 @@ export interface TombstoneRecord {
 }
 
 export interface AttachmentMetaPlaintext {
+  $type?: 'app.notesky.attachment#plaintext';
   path: string;
   mimeType: string;
 }
 
 export interface EncryptedAttachmentMeta {
+  $type?: 'app.notesky.attachment#encrypted';
   keyId: string;
-  /** base64: per-attachment key wrapped by master key */
+  /** base64url (unpadded): per-attachment key wrapped by master key */
   wrappedKey: string;
   keyNonce: string;
-  /** base64: nonce for the blob ciphertext */
+  /** base64url (unpadded): nonce for the blob ciphertext */
   blobNonce: string;
-  /** base64: nonce for the metadata ciphertext */
+  /** base64url (unpadded): nonce for the metadata ciphertext */
   metaNonce: string;
-  /** base64: XChaCha20-Poly1305 over JSON {path, mimeType, hash} */
+  /** base64url (unpadded): XChaCha20-Poly1305 over JSON {path, mimeType, hash} */
   ciphertext: string;
 }
 
@@ -101,6 +105,7 @@ export interface AttachmentRecord {
 }
 
 export interface FolderMetaPlaintext {
+  $type?: 'app.notesky.folder#plaintext';
   path: string;
 }
 

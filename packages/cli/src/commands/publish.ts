@@ -1,3 +1,4 @@
+import { promises as fs } from 'node:fs';
 import { boundVaultDir } from '../config';
 import { flipPublicFlag, runSync, withAuthRetry, type SyncSummary } from '../session';
 import { requireConfig, withVaultLock, type CommandDeps } from './context';
@@ -20,10 +21,37 @@ export async function publishCommand(
     // Sign in before touching the note, so a bad login leaves it unchanged.
     const first = await deps.connect(cfg);
     const flip = await flipPublicFlag(cfg, args.path, args.makePublic, args.slug);
+    if (!flip.changed) {
+      return {
+        ok: true,
+        path: args.path,
+        published: args.makePublic,
+        changed: false,
+        message: flip.message,
+        sync: null,
+      };
+    }
     // Only the sync is retried on an auth failure: the frontmatter flip already happened.
-    const sync = flip.changed
-      ? await withAuthRetry(async (n) => runSync(cfg, { pds: n === 0 ? first.pds : (await deps.connect(cfg)).pds }))
-      : null;
-    return { ok: true, path: args.path, published: args.makePublic, changed: flip.changed, message: flip.message, sync };
+    // If sync fails, restore the original note content so a failed publish doesn't leave
+    // notesky_public: true on disk for the next daemon sync.
+    let sync: SyncSummary;
+    try {
+      sync = await withAuthRetry(async (n) =>
+        runSync(cfg, { pds: n === 0 ? first.pds : (await deps.connect(cfg)).pds })
+      );
+    } catch (err) {
+      if (flip.previousContent !== undefined && flip.absPath) {
+        await fs.writeFile(flip.absPath, flip.previousContent, 'utf8').catch(() => {});
+      }
+      throw err;
+    }
+    return {
+      ok: true,
+      path: args.path,
+      published: args.makePublic,
+      changed: true,
+      message: flip.message,
+      sync,
+    };
   });
 }

@@ -6,8 +6,14 @@ function globToRegExp(pattern: string): RegExp {
     const ch = pattern[i];
     if (ch === '*') {
       if (pattern[i + 1] === '*') {
-        re += '.*';
-        i++;
+        if (pattern[i + 2] === '/') {
+          // "**/foo" matches both "foo" at root and "a/b/foo"
+          re += '(?:.*/)?';
+          i += 2;
+        } else {
+          re += '.*';
+          i++;
+        }
       } else {
         re += '[^/]*';
       }
@@ -21,14 +27,15 @@ function globToRegExp(pattern: string): RegExp {
 }
 
 export function isIgnored(path: string, patterns: string[]): boolean {
+  const normPath = path.normalize('NFC');
   for (const raw of patterns) {
-    const pat = raw.trim();
+    const pat = raw.trim().replace(/^\/+/, '');
     if (!pat) continue;
     if (pat.includes('*')) {
-      if (globToRegExp(pat).test(path)) return true;
+      if (globToRegExp(pat).test(normPath)) return true;
     } else {
       const prefix = pat.endsWith('/') ? pat.slice(0, -1) : pat;
-      if (path === prefix || path.startsWith(`${prefix}/`)) return true;
+      if (normPath === prefix || normPath.startsWith(`${prefix}/`)) return true;
     }
   }
   return false;

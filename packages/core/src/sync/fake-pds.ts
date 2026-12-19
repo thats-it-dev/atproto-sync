@@ -16,6 +16,7 @@ async function sha256HexOf(bytes: Uint8Array): Promise<string> {
 export class FakePds implements PdsClient {
   private collections = new Map<string, Map<string, { cid: string; value: unknown }>>();
   private cidCounter = 0;
+  private revCounter = 0;
   private blobs = new Map<string, Uint8Array>();
   private readonly blobLimit: number;
 
@@ -43,6 +44,10 @@ export class FakePds implements PdsClient {
 
   async getBlobLimit(): Promise<number> {
     return this.blobLimit;
+  }
+
+  async getLatestCommit(): Promise<string> {
+    return `rev-${this.revCounter}`;
   }
 
   private nextCid(): string {
@@ -74,6 +79,7 @@ export class FakePds implements PdsClient {
     }
     const cid = this.nextCid();
     col.set(rkey, { cid, value: structuredClone(value) });
+    this.revCounter++;
     return { cid };
   }
 
@@ -110,6 +116,7 @@ export class FakePds implements PdsClient {
       this.collection(w.collection).set(w.rkey, { cid, value: structuredClone(w.value) });
       results.push({ cid });
     }
+    if (writes.length > 0) this.revCounter++;
     return results;
   }
 
@@ -119,6 +126,6 @@ export class FakePds implements PdsClient {
     if (typeof swapCid === 'string' && existing?.cid !== swapCid) {
       throw new CasError(`stale cid for ${collection}/${rkey}`);
     }
-    col.delete(rkey);
+    if (col.delete(rkey)) this.revCounter++;
   }
 }

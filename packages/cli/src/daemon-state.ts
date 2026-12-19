@@ -2,6 +2,7 @@
  * <vault>/.atpsync/daemon.json: what the daemon last did, so `status` can
  * report it without IPC. Written atomically (tmp + rename), updates serialized.
  */
+import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { daemonStatePath } from './paths';
@@ -52,8 +53,14 @@ export class DaemonStateWriter {
 
   private async write(json: string): Promise<void> {
     const file = daemonStatePath(this.vaultDir);
-    await fs.mkdir(path.dirname(file), { recursive: true });
-    await fs.writeFile(`${file}.tmp`, json, 'utf8');
-    await fs.rename(`${file}.tmp`, file);
+    await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+    const tmp = `${file}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+    try {
+      await fs.writeFile(tmp, json, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      await fs.rename(tmp, file);
+    } catch (err) {
+      await fs.rm(tmp, { force: true });
+      throw err;
+    }
   }
 }
