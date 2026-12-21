@@ -1,9 +1,11 @@
 import {
   ATTACHMENT_COLLECTION,
+  FOLDER_COLLECTION,
   FORMAT_VERSION,
   NOTE_COLLECTION,
   TOMBSTONE_COLLECTION,
   buildEncryptedAttachment,
+  buildEncryptedFolder,
   buildEncryptedNote,
   buildPlaintextAttachment,
   buildPlaintextNote,
@@ -11,12 +13,13 @@ import {
   sha256Hex,
 } from '../lexicon/build';
 import { getPublicSlug, isPublicNote } from '../publish/frontmatter';
-import type { AttachmentRecord, NoteRecord, TombstoneRecord } from '../lexicon/types';
+import type { AttachmentRecord, FolderRecord, NoteRecord, TombstoneRecord } from '../lexicon/types';
 import {
   decryptAttachmentBlob,
   decryptAttachmentMeta,
   encryptAttachment,
 } from '../crypto/attachment';
+import { decryptFolder, encryptFolder } from '../crypto/folder';
 import { mimeFromPath, resolvePublicAttachments } from '../publish/cascade';
 import { decryptNote, encryptNote } from '../crypto/note';
 import { CasError, PdsClient } from './pds';
@@ -43,6 +46,17 @@ export interface VaultAdapter {
    * without it, moves are inferred from identical content where possible.
    */
   takeRenames?(): Promise<RenameHint[]>;
+  /**
+   * All non-ignored relative POSIX folder paths (no leading/trailing slash).
+   * Optional: when readAllFolders, createFolder, and removeFolder are all
+   * implemented, SyncEngine also syncs app.notesky.folder records so empty
+   * folders create, rename, and delete across devices.
+   */
+  readAllFolders?(): Promise<string[]>;
+  /** Ensure a folder (and any missing parents) exists locally. */
+  createFolder?(path: string): Promise<void>;
+  /** Remove a folder locally ONLY if empty (or containing only disposable OS junk). */
+  removeFolder?(path: string): Promise<void>;
 }
 
 export interface IndexStore {
@@ -120,6 +134,8 @@ function blobRefString(blob: unknown): string {
  */
 interface CollectionStrategy {
   collection: string;
+  /** Skip content-based rename heuristics (used for folders, whose sentinel content is identical). */
+  disableContentRename?: boolean;
   /** Local view + any paths that must be frozen (e.g. oversized attachments). */
   listLocal(): Promise<{ files: LocalFile[]; frozenPaths?: string[] }>;
   /** Remote view of one listed record. Throws on undecryptable/unsupported/unsafe → record is frozen. */
@@ -168,11 +184,22 @@ function opPhase(op: Op): number {
   }
 }
 
+function isFolderScopeError(err: unknown): boolean {
+  const e = err as { status?: unknown; error?: unknown; message?: unknown } | null;
+  if (!e) return false;
+  if (Number(e.status) === 403) return true;
+  const code = typeof e.error === 'string' ? e.error : '';
+  if (/scope|forbidden/i.test(code)) return true;
+  const msg = typeof e.message === 'string' ? e.message : '';
+  return /insufficient.*scope|missing.*scope|scope.*folder|app\.notesky\.folder/i.test(msg);
+}
+
 export class SyncEngine {
   private readonly opts: SyncEngineOptions;
   private readonly cursorState: SyncCursorState;
   private inFlight: Promise<void> | null = null;
   private stashSeq = 0;
+  private folderSyncDisabled = false;
   /** Repo paths (`collection/rkey`) written to the PDS in the most recent sync() call. */
   lastPushedPaths: string[] = [];
 
@@ -482,6 +509,74 @@ export class SyncEngine {
     };
   }
 
+  private foldersStrategy(cachedLocalFolders?: LocalFile[]): CollectionStrategy {
+    const { vault, masterKey } = this.opts;
+    return {
+      collection: FOLDER_COLLECTION,
+      disableContentRename: true,
+
+      listLocal: async () => {
+        if (cachedLocalFolders) return { files: cachedLocalFolders };
+        const raw = (await vault.readAllFolders!())
+          .map((p) => p.normalize('NFC').replace(/^\/+|\/+$/g, ''))
+          .filter((p) => p.length > 0 && p !== CONFLICTS_FOLDER && !p.startsWith(`${CONFLICTS_FOLDER}/`));
+        const unique = [...new Set(raw)];
+        return { files: unique.map((path) => ({ path, content: 'dir' })) };
+      },
+
+      decryptRemote: async (rec) => {
+        const value = rec.value as FolderRecord;
+        this.checkFormatVersion(value);
+        if (!value.meta || typeof value.meta !== 'object') {
+          throw new Error('Malformed folder record metadata');
+        }
+        const rawPath =
+          'ciphertext' in value.meta
+            ? (await decryptFolder(value.meta, masterKey)).path
+            : value.meta.path;
+        if (typeof rawPath !== 'string') {
+          throw new Error('Malformed folder record path');
+        }
+        const safePath = this.validateRemotePath(rawPath);
+        return { path: safePath, content: 'dir' };
+      },
+
+      makeRecord: async (path) => {
+        const meta = await encryptFolder({ path }, masterKey);
+        return buildEncryptedFolder({
+          vault: this.opts.vaultRkey,
+          meta,
+          updatedAt: this.nowIso(),
+        });
+      },
+
+      preparePull: async (path) => {
+        return async () => {
+          await vault.createFolder!(path);
+        };
+      },
+
+      resolveMerge: async () => {
+        return { accept: true };
+      },
+
+      stashLocal: async () => {
+        // Folders carry no file content to stash.
+      },
+
+      removeLocal: async (path) => {
+        await vault.removeFolder!(path);
+      },
+
+      unreadableWarning: (count) => {
+        return (
+          `${count} folder record(s) could not be decrypted and were skipped. ` +
+          'Check that every device uses the same passphrase.'
+        );
+      },
+    };
+  }
+
   /** Oversized paths found by the most recent sync (visible in settings). */
   lastSkippedPaths: string[] = [];
 
@@ -504,10 +599,17 @@ export class SyncEngine {
   private async syncOnce(): Promise<boolean> {
     const forCollection = (entries: IndexEntry[], collection: string) =>
       entries.filter((e) => (e.collection ?? NOTE_COLLECTION) === collection);
+    const otherThan = (entries: IndexEntry[], collection: string) =>
+      entries.filter((e) => (e.collection ?? NOTE_COLLECTION) !== collection);
+
+    const { vault } = this.opts;
+    const supportsFolders = Boolean(
+      !this.folderSyncDisabled && vault.readAllFolders && vault.createFolder && vault.removeFolder
+    );
 
     this.stashSeq = 0;
     let entries = await this.opts.index.load();
-    const rawRenames = (await this.opts.vault.takeRenames?.()) ?? [];
+    const rawRenames = (await vault.takeRenames?.()) ?? [];
     const renames = rawRenames.map((r) => ({
       from: r.from.normalize('NFC'),
       to: r.to.normalize('NFC'),
@@ -519,7 +621,7 @@ export class SyncEngine {
     }
 
     // Lightweight repo-head check: if neither the remote repo rev nor any
-    // local note/attachment changed since the last clean sync, skip all
+    // local note/attachment/folder changed since the last clean sync, skip all
     // listRecords calls, WASM decryption, and index writes completely.
     let revAtStart: string | null = null;
     if (this.opts.pds.getLatestCommit) {
@@ -533,7 +635,8 @@ export class SyncEngine {
 
     const noteEntries = forCollection(entries, NOTE_COLLECTION);
     const attachmentEntries = forCollection(entries, ATTACHMENT_COLLECTION);
-    const localNotes = (await this.opts.vault.readAll())
+    const folderEntries = forCollection(entries, FOLDER_COLLECTION);
+    const localNotes = (await vault.readAll())
       .map((f) => ({ path: f.path.normalize('NFC'), content: f.content }))
       .filter((f) => !f.path.startsWith(`${CONFLICTS_FOLDER}/`));
 
@@ -547,11 +650,15 @@ export class SyncEngine {
       const attStrategy = this.attachmentsStrategy(localNotes);
       const { files: localAtts, frozenPaths: skippedAtts = [] } = await attStrategy.listLocal();
       if (skippedAtts.length === 0 && SyncEngine.localMatchesIndex(localAtts, attachmentEntries)) {
-        return false;
+        if (!supportsFolders) return false;
+        const { files: localFolders } = await this.foldersStrategy().listLocal();
+        if (SyncEngine.localMatchesIndex(localFolders, folderEntries)) {
+          return false;
+        }
       }
     }
 
-    // Fetch tombstones once per cycle and share across both collections.
+    // Fetch tombstones once per cycle and share across all collections.
     const allTombstones = (await this.opts.pds.listRecords(TOMBSTONE_COLLECTION)).filter(
       (t) => (t.value as TombstoneRecord).vault === this.opts.vaultRkey
     );
@@ -559,7 +666,7 @@ export class SyncEngine {
     const notesResult = await this.syncCollection(
       this.notesStrategy(localNotes),
       noteEntries,
-      attachmentEntries,
+      otherThan(entries, NOTE_COLLECTION),
       allTombstones
     );
     if (notesResult.dirty) {
@@ -569,11 +676,11 @@ export class SyncEngine {
     }
 
     // Only reload index / re-read local notes if the notes pass changed anything.
-    const latestEntries = notesResult.indexMutated ? await this.opts.index.load() : entries;
+    let latestEntries = notesResult.indexMutated ? await this.opts.index.load() : entries;
     const attResult = await this.syncCollection(
       this.attachmentsStrategy(notesResult.localMutated ? undefined : localNotes),
       forCollection(latestEntries, ATTACHMENT_COLLECTION),
-      forCollection(latestEntries, NOTE_COLLECTION),
+      otherThan(latestEntries, ATTACHMENT_COLLECTION),
       allTombstones
     );
     if (attResult.dirty) {
@@ -581,9 +688,38 @@ export class SyncEngine {
       return true;
     }
 
-    const finalEntryCount = attResult.finalEntryCount;
-    const totalRemoteWrites = notesResult.remoteWrites + attResult.remoteWrites;
-    const hadUnreadable = notesResult.hadUnreadable || attResult.hadUnreadable;
+    let finalEntryCount = attResult.finalEntryCount;
+    let totalRemoteWrites = notesResult.remoteWrites + attResult.remoteWrites;
+    let hadUnreadable = notesResult.hadUnreadable || attResult.hadUnreadable;
+
+    if (supportsFolders) {
+      latestEntries = attResult.indexMutated ? await this.opts.index.load() : latestEntries;
+      try {
+        const folderResult = await this.syncCollection(
+          this.foldersStrategy(),
+          forCollection(latestEntries, FOLDER_COLLECTION),
+          otherThan(latestEntries, FOLDER_COLLECTION),
+          allTombstones
+        );
+        if (folderResult.dirty) {
+          this.cursorState.lastRev = null;
+          return true;
+        }
+        finalEntryCount = folderResult.finalEntryCount;
+        totalRemoteWrites += folderResult.remoteWrites;
+        hadUnreadable = hadUnreadable || folderResult.hadUnreadable;
+      } catch (err) {
+        if (isFolderScopeError(err)) {
+          this.folderSyncDisabled = true;
+          this.opts.onWarning?.(
+            'Empty folder sync was skipped because your OAuth session does not have folder permissions yet. Notes and attachments still synced.'
+          );
+        } else {
+          throw err;
+        }
+      }
+    }
+
     if (
       revAtStart !== null &&
       totalRemoteWrites === 0 &&
@@ -728,7 +864,9 @@ export class SyncEngine {
 
     const tombstonedRkeys = new Set(tombstonesByTarget.keys());
     const activeRemote = remote.filter((r) => !frozenPaths.has(r.path));
-    const allOps = reconcile(activeLocal, activeRemote, activeIndex);
+    const allOps = reconcile(activeLocal, activeRemote, activeIndex, {
+      disableContentRename: strategy.disableContentRename,
+    });
     let dirty = false;
 
     // Garbage-collect index entries deleted on both sides (tombstoned remotely
@@ -757,11 +895,18 @@ export class SyncEngine {
 
     // Creates are order-independent of the other ops (paths are disjoint), so
     // they run as atomic batches; remaining ops execute in phased order
-    // (deleteLocal -> stashConflict -> merge -> pull/push/adopt/deleteRemote).
+    // (deleteLocal deepest-first -> stashConflict -> merge -> pull/push/adopt/deleteRemote).
     const creates = allOps.filter((op) => op.kind === 'pushCreate');
     const ops = allOps
       .filter((op) => op.kind !== 'pushCreate')
-      .sort((a, b) => opPhase(a) - opPhase(b));
+      .sort((a, b) => {
+        const phaseDiff = opPhase(a) - opPhase(b);
+        if (phaseDiff !== 0) return phaseDiff;
+        if (a.kind === 'deleteLocal' && b.kind === 'deleteLocal') {
+          return b.path.split('/').length - a.path.split('/').length;
+        }
+        return 0;
+      });
 
     // Track paths written during this cycle so swap/chain renames never unlink
     // a file that an earlier op in the same cycle just wrote.

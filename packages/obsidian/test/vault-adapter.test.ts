@@ -253,6 +253,32 @@ describe('ObsidianVaultAdapter.remove & pruneEmptyFolders', () => {
   });
 });
 
+describe('ObsidianVaultAdapter folder sync methods', () => {
+  it('createFolder and removeFolder respect empty/disposable checks and keep non-empty folders', async () => {
+    const { app, trashed } = fakeApp(['Keep/a.md'], ['EmptyDir/.DS_Store', 'DotDir/.gitignore']);
+    (app.vault as Record<string, unknown>).getAbstractFileByPath = (p: string) => {
+      if (p === 'EmptyDir' || p === 'Keep' || p === 'DotDir') return tfolder(p);
+      return null;
+    };
+    (app.vault as Record<string, unknown>).getAllLoadedFiles = () => [
+      tfolder(''),
+      tfolder('EmptyDir'),
+      tfolder('Keep'),
+      tfolder('Sync Conflicts'),
+    ];
+    const adapter = new ObsidianVaultAdapter(app as never, () => []);
+
+    expect(await adapter.readAllFolders()).toEqual(['EmptyDir', 'Keep']);
+
+    await adapter.removeFolder('Keep');
+    await adapter.removeFolder('DotDir');
+    expect(trashed).toEqual([]);
+
+    await adapter.removeFolder('EmptyDir');
+    expect(trashed).toEqual(['EmptyDir']);
+  });
+});
+
 describe('ObsidianVaultAdapter self-write suppression', () => {
   it('marks paths written/removed by the adapter as own changes for the TTL window', async () => {
     vi.useFakeTimers();

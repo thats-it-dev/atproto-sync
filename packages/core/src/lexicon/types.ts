@@ -109,11 +109,22 @@ export interface FolderMetaPlaintext {
   path: string;
 }
 
+export interface EncryptedFolderMeta {
+  $type?: 'app.notesky.folder#encrypted';
+  keyId: string;
+  /** base64url (unpadded): per-folder key wrapped by master key */
+  wrappedKey: string;
+  keyNonce: string;
+  contentNonce: string;
+  /** base64url (unpadded): XChaCha20-Poly1305 over JSON {path} */
+  ciphertext: string;
+}
+
 export interface FolderRecord {
   $type: 'app.notesky.folder';
   vault: string;
   formatVersion: number;
   createdAt?: string;
   updatedAt: string;
-  meta: EncryptedContent | FolderMetaPlaintext;
+  meta: EncryptedFolderMeta | FolderMetaPlaintext;
 }

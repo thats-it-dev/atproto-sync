@@ -1,5 +1,5 @@
 import { App, TFile, TFolder, normalizePath } from 'obsidian';
-import type { VaultAdapter } from '@atproto-sync/core/sync/engine';
+import { CONFLICTS_FOLDER, type VaultAdapter } from '@atproto-sync/core/sync/engine';
 import type { LocalFile, RenameHint } from '@atproto-sync/core/sync/reconcile';
 import { sha256Hex } from '@atproto-sync/core/lexicon/build';
 import { isIgnored } from '@atproto-sync/core/sync/ignore';
@@ -236,5 +236,58 @@ export class ObsidianVaultAdapter implements VaultAdapter {
       }
       await this.app.vault.createBinary(p, buffer);
     });
+  }
+
+  async readAllFolders(): Promise<string[]> {
+    const out: string[] = [];
+    const patterns = this.ignorePatterns();
+    const all =
+      typeof this.app.vault.getAllLoadedFiles === 'function'
+        ? this.app.vault.getAllLoadedFiles()
+        : [];
+    for (const item of all) {
+      if (!(item instanceof TFolder) || item.isRoot()) continue;
+      const p = item.path.normalize('NFC');
+      if (p === CONFLICTS_FOLDER || p.startsWith(`${CONFLICTS_FOLDER}/`)) continue;
+      if (isIgnored(p, patterns) || isIgnored(`${p}/`, patterns)) continue;
+      out.push(p);
+    }
+    return out;
+  }
+
+  async createFolder(path: string): Promise<void> {
+    const p = this.safePath(path);
+    const existing = this.app.vault.getAbstractFileByPath(p);
+    if (existing instanceof TFolder) return;
+    if (existing instanceof TFile) {
+      throw new Error(`Cannot create folder "${p}": a file exists at that path`);
+    }
+    await this.withOwnChange(p, async () => {
+      await this.app.vault.createFolder(p).catch(() => {});
+    });
+  }
+
+  async removeFolder(path: string): Promise<void> {
+    const p = this.safePath(path);
+    const folder = this.app.vault.getAbstractFileByPath(p);
+    if (!(folder instanceof TFolder) || folder.isRoot()) return;
+    let listing: { files: string[]; folders: string[] };
+    try {
+      listing = await this.app.vault.adapter.list(p);
+    } catch {
+      return;
+    }
+    const onlyDisposable = listing.files.every((f) => {
+      const name = (f.split('/').pop() ?? f).toLowerCase();
+      return DISPOSABLE_OS_FILES.has(name);
+    });
+    if (listing.folders.length > 0 || !onlyDisposable) return;
+    try {
+      await this.withOwnChange(p, async () => {
+        await this.app.fileManager.trashFile(folder);
+      });
+    } catch {
+      return;
+    }
   }
 }

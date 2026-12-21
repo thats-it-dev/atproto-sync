@@ -623,4 +623,27 @@ describe('Battery & echo optimizations (FsVaultAdapter + subscription)', () => {
       )
     ).toEqual([]);
   });
+
+  it('DEFAULT_IGNORES includes .trash/ and FsVaultAdapter syncs empty folder create/delete safely', async () => {
+    const { DEFAULT_IGNORES } = await import('../src/config');
+    expect(DEFAULT_IGNORES).toContain('.trash/');
+
+    const { vaultDir } = await tempEnv();
+    const adapter = new FsVaultAdapter(vaultDir, () => [...DEFAULT_IGNORES]);
+    await adapter.createFolder('empty-a/nested');
+    await fs.mkdir(path.join(vaultDir, '.trash', 'deleted-dir'), { recursive: true });
+    expect((await adapter.readAllFolders()).sort()).toEqual(['empty-a', 'empty-a/nested']);
+
+    // Non-empty folder is NOT removed by removeFolder
+    await fs.writeFile(path.join(vaultDir, 'empty-a/nested/keep.md'), 'hi');
+    await adapter.removeFolder('empty-a/nested');
+    expect(await adapter.readAllFolders()).toContain('empty-a/nested');
+
+    // Empty folder (even with .DS_Store) IS removed by removeFolder
+    await fs.rm(path.join(vaultDir, 'empty-a/nested/keep.md'));
+    await fs.writeFile(path.join(vaultDir, 'empty-a/nested/.DS_Store'), 'junk');
+    await adapter.removeFolder('empty-a/nested');
+    await adapter.removeFolder('empty-a');
+    expect(await adapter.readAllFolders()).toEqual([]);
+  });
 });

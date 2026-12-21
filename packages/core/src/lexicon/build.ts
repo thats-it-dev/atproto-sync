@@ -2,6 +2,8 @@ import type {
   AttachmentRecord,
   EncryptedAttachmentMeta,
   EncryptedContent,
+  EncryptedFolderMeta,
+  FolderRecord,
   NoteRecord,
   PlaintextContent,
 } from './types';
@@ -189,5 +191,48 @@ export async function buildEncryptedNote(input: EncryptedNoteInput): Promise<Not
     updatedAt: input.updatedAt,
     contentHash: await sha256Hex(content.ciphertext),
     content,
+  };
+}
+
+export interface EncryptedFolderInput {
+  vault: string;
+  meta: EncryptedFolderMeta;
+  createdAt?: string;
+  updatedAt: string;
+}
+
+export function buildEncryptedFolder(input: EncryptedFolderInput): FolderRecord {
+  const meta: EncryptedFolderMeta = {
+    $type: 'app.notesky.folder#encrypted',
+    ...input.meta,
+  };
+  return {
+    $type: 'app.notesky.folder',
+    vault: input.vault,
+    formatVersion: FORMAT_VERSION,
+    ...(input.createdAt !== undefined ? { createdAt: input.createdAt } : {}),
+    updatedAt: input.updatedAt,
+    meta,
+  };
+}
+
+export interface PlaintextFolderInput {
+  vault: string;
+  path: string;
+  createdAt?: string;
+  updatedAt: string;
+}
+
+export function buildPlaintextFolder(input: PlaintextFolderInput): FolderRecord {
+  return {
+    $type: 'app.notesky.folder',
+    vault: input.vault,
+    formatVersion: FORMAT_VERSION,
+    ...(input.createdAt !== undefined ? { createdAt: input.createdAt } : {}),
+    updatedAt: input.updatedAt,
+    meta: {
+      $type: 'app.notesky.folder#plaintext',
+      path: input.path.normalize('NFC'),
+    },
   };
 }

@@ -88,10 +88,16 @@ export type Op =
   | { kind: 'deleteLocal'; path: string; rkey: string }
   | { kind: 'stashConflict'; path: string };
 
+export interface ReconcileOptions {
+  /** Skip content-based rename matching (used for folders, which all share identical sentinel content). */
+  disableContentRename?: boolean;
+}
+
 export function reconcile(
   local: LocalFile[],
   remote: RemoteNote[],
-  index: IndexEntry[]
+  index: IndexEntry[],
+  options: ReconcileOptions = {}
 ): Op[] {
   const ops: Op[] = [];
 
@@ -141,29 +147,31 @@ export function reconcile(
   // new path onto the same rkey instead of delete+create.
   const renamedRkeys = new Set<string>();
   const renamedPaths = new Set<string>();
-  for (const entry of index) {
-    if (localByPath.has(entry.path)) continue;
-    if (entry.baseContent.length === 0) continue;
-    const rec = remoteByRkey.get(entry.rkey);
-    if (!rec || rec.deleted || rec.cid !== entry.lastCid) continue;
-    const matches = local.filter(
-      (f) =>
-        !indexByPath.has(f.path) &&
-        !remoteByPath.has(f.path) &&
-        !renamedPaths.has(f.path) &&
-        f.content === entry.baseContent
-    );
-    if (matches.length === 1) {
-      const moved = matches[0];
-      ops.push({
-        kind: 'push',
-        path: moved.path,
-        rkey: entry.rkey,
-        content: moved.content,
-        swapCid: rec.cid,
-      });
-      renamedRkeys.add(entry.rkey);
-      renamedPaths.add(moved.path);
+  if (!options.disableContentRename) {
+    for (const entry of index) {
+      if (localByPath.has(entry.path)) continue;
+      if (entry.baseContent.length === 0) continue;
+      const rec = remoteByRkey.get(entry.rkey);
+      if (!rec || rec.deleted || rec.cid !== entry.lastCid) continue;
+      const matches = local.filter(
+        (f) =>
+          !indexByPath.has(f.path) &&
+          !remoteByPath.has(f.path) &&
+          !renamedPaths.has(f.path) &&
+          f.content === entry.baseContent
+      );
+      if (matches.length === 1) {
+        const moved = matches[0];
+        ops.push({
+          kind: 'push',
+          path: moved.path,
+          rkey: entry.rkey,
+          content: moved.content,
+          swapCid: rec.cid,
+        });
+        renamedRkeys.add(entry.rkey);
+        renamedPaths.add(moved.path);
+      }
     }
   }
 

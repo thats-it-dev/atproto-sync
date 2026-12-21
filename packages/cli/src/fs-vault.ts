@@ -14,6 +14,7 @@ import type { LocalFile, RenameHint } from '@atproto-sync/core/sync/reconcile';
 
 const MARKDOWN_RE = /\.md$/i;
 const DEFAULT_OWN_CHANGE_TTL_MS = 3000;
+const DISPOSABLE_OS_FILES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
 
 /** atpsync's own per-vault files (index, lock, daemon state): never synced, whatever the user's ignore list says. */
 export const INTERNAL_IGNORES = ['.atpsync/'];
@@ -408,5 +409,67 @@ export class FsVaultAdapter implements VaultAdapter {
       n++;
     }
     return n;
+  }
+
+  /** All non-ignored relative POSIX folder paths in the vault (excluding Sync Conflicts). */
+  async readAllFolders(): Promise<string[]> {
+    const out: string[] = [];
+    const walkDirs = async (dir: string): Promise<void> => {
+      let entries;
+      try {
+        entries = await fs.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue; // skips files & symlinks
+        const full = path.join(dir, ent.name);
+        const rel = this.toRel(full);
+        if (this.ignored(`${rel}/`) || this.ignored(rel)) continue;
+        if (rel === CONFLICTS_FOLDER || rel.startsWith(`${CONFLICTS_FOLDER}/`)) continue;
+        out.push(rel);
+        await walkDirs(full);
+      }
+    };
+    await walkDirs(this.root);
+    return out;
+  }
+
+  /** Ensure a folder (and parents) exists inside the vault. */
+  async createFolder(relPath: string): Promise<void> {
+    const abs = await this.toSafeWritableAbs(relPath, false);
+    await this.withOwnChange(relPath, async () => {
+      await fs.mkdir(abs, { recursive: true });
+    });
+  }
+
+  /**
+   * Remove a folder ONLY if it contains no subdirectories and at most
+   * disposable OS junk files (.DS_Store, Thumbs.db, desktop.ini).
+   */
+  async removeFolder(relPath: string): Promise<void> {
+    const abs = await this.toSafeWritableAbs(relPath, false);
+    let entries;
+    try {
+      entries = await fs.readdir(abs, { withFileTypes: true });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw err;
+    }
+    for (const ent of entries) {
+      if (ent.isDirectory() || ent.isSymbolicLink()) return;
+      if (!DISPOSABLE_OS_FILES.has(ent.name.toLowerCase())) return;
+    }
+    await this.withOwnChange(relPath, async () => {
+      for (const ent of entries) {
+        await fs.rm(path.join(abs, ent.name), { force: true }).catch(() => {});
+      }
+      try {
+        await fs.rmdir(abs);
+      } catch {
+        return; // raced with a new file; leave intact
+      }
+      await this.pruneEmptyDirs(path.dirname(abs));
+    });
   }
 }

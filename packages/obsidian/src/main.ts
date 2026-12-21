@@ -1,4 +1,4 @@
-import { Notice, Plugin, TFile } from 'obsidian';
+import { Notice, Plugin, TFile, TFolder } from 'obsidian';
 import { Agent } from '@atproto/api';
 import { CONFLICTS_FOLDER, SyncEngine } from '@atproto-sync/core/sync/engine';
 import { isIgnored } from '@atproto-sync/core/sync/ignore';
@@ -128,6 +128,7 @@ export default class AtprotoSyncPlugin extends Plugin {
   private lastSyncAt: Date | null = null;
   private debounceTimer: number | null = null;
   private firstDebounceAt: number | null = null;
+  private pendingFlush = false;
   private intervalHandle: number | null = null;
 
   private hideProgressNotice(): void {
@@ -242,19 +243,21 @@ export default class AtprotoSyncPlugin extends Plugin {
     if (typeof document !== 'undefined') {
       this.registerDomEvent(document, 'visibilitychange', () => {
         if (document.hidden) {
-          // Flush pending local edits before the OS suspends/backgrounds Obsidian.
+          // Flush pending local edits/deletes before the OS suspends/backgrounds Obsidian.
+          // Keep pendingFlush=true until runSync succeeds so an interrupted flush retries on resume.
           if (this.debounceTimer !== null) {
             window.clearTimeout(this.debounceTimer);
             this.debounceTimer = null;
             this.firstDebounceAt = null;
+            this.pendingFlush = true;
             void this.runSync();
           }
         } else {
-          // Catch up on remote changes after returning to the foreground.
+          // Catch up immediately if a background flush did not finish, or after returning from background.
           const s = this.settings;
           if (!hasAuth(s) || !s.masterKeyB64 || !s.vaultRkey) return;
           const elapsed = this.lastSyncAt ? Date.now() - this.lastSyncAt.getTime() : Infinity;
-          if (elapsed >= RESUME_SYNC_MIN_GAP_MS) {
+          if (this.pendingFlush || elapsed >= RESUME_SYNC_MIN_GAP_MS) {
             void this.runSync();
           }
         }
@@ -290,14 +293,20 @@ export default class AtprotoSyncPlugin extends Plugin {
     );
     this.registerEvent(
       this.app.vault.on('create', (file) => {
-        if (file instanceof TFile && !this.shouldIgnoreVaultEvent(file.path)) {
+        if (
+          (file instanceof TFile || file instanceof TFolder) &&
+          !this.shouldIgnoreVaultEvent(file.path)
+        ) {
           this.scheduleSync();
         }
       })
     );
     this.registerEvent(
       this.app.vault.on('delete', (file) => {
-        if (file instanceof TFile && !this.shouldIgnoreVaultEvent(file.path)) {
+        if (
+          (file instanceof TFile || file instanceof TFolder) &&
+          !this.shouldIgnoreVaultEvent(file.path)
+        ) {
           this.scheduleSync();
         }
       })
@@ -556,6 +565,7 @@ export default class AtprotoSyncPlugin extends Plugin {
     try {
       await this.engine.sync();
       this.lastSyncAt = new Date();
+      this.pendingFlush = false;
       this.setStatus('idle');
       succeeded = true;
     } catch (err) {

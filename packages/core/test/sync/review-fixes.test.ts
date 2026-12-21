@@ -504,4 +504,129 @@ describe('core sync review regression tests', () => {
     expect(listCalls).toBeGreaterThan(0);
     expect(vault.files.get('note.md')).toBe('updated remotely');
   });
+
+  it('Folders: empty folder create, nested delete, move-all-out + delete, and non-empty safety across two devices', async () => {
+    class FolderAwareVault extends FakeVault {
+      folders = new Set<string>();
+
+      private ensureParents(p: string) {
+        const parts = p.split('/');
+        for (let i = 1; i < parts.length; i++) {
+          this.folders.add(parts.slice(0, i).join('/'));
+        }
+      }
+
+      override async write(path: string, content: string): Promise<void> {
+        this.ensureParents(path);
+        await super.write(path, content);
+      }
+
+      async readAllFolders(): Promise<string[]> {
+        return [...this.folders];
+      }
+
+      async createFolder(path: string): Promise<void> {
+        this.ensureParents(path);
+        this.folders.add(path);
+      }
+
+      async removeFolder(path: string): Promise<void> {
+        const prefix = `${path}/`;
+        const hasChild =
+          [...this.files.keys()].some((p) => p.startsWith(prefix)) ||
+          [...this.binaries.keys()].some((p) => p.startsWith(prefix)) ||
+          [...this.folders].some((f) => f.startsWith(prefix));
+        if (!hasChild) this.folders.delete(path);
+      }
+    }
+
+    const pds = new FakePds();
+    const vA = new FolderAwareVault();
+    const vB = new FolderAwareVault();
+    const eA = new SyncEngine({ pds, vault: vA, index: new FakeIndexStore(), masterKey: MASTER, vaultRkey: 'test-vault' });
+    const eB = new SyncEngine({ pds, vault: vB, index: new FakeIndexStore(), masterKey: MASTER, vaultRkey: 'test-vault' });
+
+    // 1. Empty folder + nested empty subfolder sync from A -> B
+    await vA.createFolder('index-inbox/sub');
+    await vA.write('index-inbox/n1.md', 'note 1');
+    await eA.sync();
+    await eB.sync();
+    expect(vB.folders.has('index-inbox')).toBe(true);
+    expect(vB.folders.has('index-inbox/sub')).toBe(true);
+    expect(vB.files.get('index-inbox/n1.md')).toBe('note 1');
+
+    // 2. Move note out to inbox/index/ and delete index-inbox/sub + index-inbox on A
+    await vA.rename('index-inbox/n1.md', 'inbox/index/n1.md');
+    await vA.createFolder('inbox/index');
+    await vA.removeFolder('index-inbox/sub');
+    await vA.removeFolder('index-inbox');
+    await eA.sync();
+    await eB.sync();
+    expect(vB.files.get('inbox/index/n1.md')).toBe('note 1');
+    expect(vB.folders.has('inbox/index')).toBe(true);
+    expect(vB.folders.has('index-inbox/sub')).toBe(false);
+    expect(vB.folders.has('index-inbox')).toBe(false);
+
+    // 3. Safety: if A deletes a folder while B creates a new note inside it, B keeps its folder & note
+    await vA.createFolder('shared');
+    await eA.sync();
+    await eB.sync();
+    await vA.removeFolder('shared');
+    await vB.write('shared/keep.md', 'important');
+    await eA.sync();
+    await eB.sync();
+    expect(vB.files.get('shared/keep.md')).toBe('important');
+    expect(vB.folders.has('shared')).toBe(true);
+  });
+
+  it('Folders: gracefully skips folder sync on 403 InsufficientScope without breaking note sync', async () => {
+    const pds = new FakePds();
+    const scopedPds = new Proxy(pds, {
+      get(target, prop, receiver) {
+        if (prop === 'applyCreates' || prop === 'putRecord') {
+          return async (...args: unknown[]) => {
+            const isFolder =
+              prop === 'putRecord'
+                ? args[0] === 'app.notesky.folder'
+                : Array.isArray(args[0]) && args[0].some((w: { collection: string }) => w.collection === 'app.notesky.folder');
+            if (isFolder) {
+              const err = Object.assign(new Error('InsufficientScope for app.notesky.folder'), {
+                status: 403,
+                error: 'InsufficientScope',
+              });
+              throw err;
+            }
+            return (Reflect.get(target, prop, receiver) as (...a: unknown[]) => unknown).apply(target, args);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const vault = new FakeVault() as FakeVault & {
+      readAllFolders(): Promise<string[]>;
+      createFolder(p: string): Promise<void>;
+      removeFolder(p: string): Promise<void>;
+    };
+    vault.readAllFolders = async () => ['empty-dir'];
+    vault.createFolder = async () => {};
+    vault.removeFolder = async () => {};
+    const warnings: string[] = [];
+    const engine = new SyncEngine({
+      pds: scopedPds,
+      vault,
+      index: new FakeIndexStore(),
+      masterKey: MASTER,
+      vaultRkey: 'test-vault',
+      onWarning: (m) => warnings.push(m),
+    });
+
+    await vault.write('still-works.md', 'notes sync fine');
+    await engine.sync();
+    expect((await pds.listRecords(NOTE_COLLECTION)).length).toBe(1);
+    expect(warnings.some((w) => /folder permissions/i.test(w))).toBe(true);
+
+    // Subsequent syncs do not repeat the warning
+    await engine.sync();
+    expect(warnings.filter((w) => /folder permissions/i.test(w)).length).toBe(1);
+  });
 });

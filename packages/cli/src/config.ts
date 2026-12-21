@@ -47,7 +47,7 @@ export interface AtpsyncConfig {
   lastSyncAt?: string;
 }
 
-export const DEFAULT_IGNORES = ['.obsidian/', '.atpsync/', '.git/', 'node_modules/', 'Sync Conflicts/'];
+export const DEFAULT_IGNORES = ['.obsidian/', '.atpsync/', '.git/', '.trash/', 'node_modules/', 'Sync Conflicts/'];
 
 export const DEFAULT_CONFIG: AtpsyncConfig = {
   identifier: '',
